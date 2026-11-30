@@ -9,10 +9,10 @@ import { sessionTags, sessionBackground, sessionPlanFacts } from '../agents/core
 import { ClaudeAdapter } from '../agents/claude/server/adapter.js'
 import { isRead, commandLabel } from '../agents/core/shell.js'
 import { checkFiles } from '../agents/core/server/childReport.js'
-import { parseGantt, projectPlan, scheduleEvents, ganttFences, contextFacts, planLines, datedGantt, type AgentFact } from '../agents/core/plan.js'
+import { parseGantt, projectPlan, scheduleEvents, ganttFences, contextFacts, planLines, datedGantt, activityOf, type AgentFact } from '../agents/core/plan.js'
 import { scheduleChart } from '../agents/core/client/gantt.js'
 import { machineLine } from '../agents/core/server/machine.js'
-import { inProject, processLabel } from '../agents/core/server/processes.js'
+import { inProject, processLabel, groupProcesses } from '../agents/core/server/processes.js'
 import type { Event } from '../agents/core/events.js'
 import type { ChildRow } from '../agents/core/client/types.js'
 
@@ -466,17 +466,16 @@ describe('plan', () => {
   const gantt = [
     'gantt', '  dateFormat HH:mm', '  %% cost b1 10k, pb 0', '  section Wave 1',
     '  parser fix :pf, 16:20, 25m', '  grid rekey :gr, 16:20, 40m', '  section Land',
-    '  batch 1 :b1, after pf gr, 10m', '  put-back :pb, 20m', '  Target :milestone, end, 19:00, 0m'].join('\n')
+    '  batch 1 :b1, after pf gr, 10m', '  put-back :pb, 20m'].join('\n')
 
-  it('reads bars, dependencies, the Target and the plan\'s costs; a time is the one nearest the post', () => {
+  it('reads bars, dependencies and the plan\'s costs; a time is the one nearest the post', () => {
     const p = parseGantt(gantt, at(16, 0))
     expect(p.errors).toEqual([])
-    expect(p.target).toBe(at(19, 0))
     expect([...p.costs]).toEqual([['b1', 10_000], ['pb', 0]])
     expect(parseGantt('gantt\n %% cost 20k\n a :x, 16:00, 5m', at(16, 0)).defaultCost).toBe(20_000)
-    // No Target: no fit test, no slack, and the status head names only the ETA.
+    // The status head names the ETA.
     const bare = projectPlan(parseGantt('gantt\n a :x, 16:00, 5m', at(16, 0)), 1, [], undefined, at(16, 1))
-    expect([bare.slack, bare.bars[0]!.fitsTime, planLines(bare)[0]]).toEqual([undefined, true, 'Plan v1, posted 1m ago: ETA 04:06 PM.'])
+    expect(planLines(bare)[0]).toBe('Plan v1, posted 1m ago: ETA 04:06 PM.')
     expect(p.bars.map(b => [b.title, b.start, b.end, b.deps])).toEqual([
       ['parser fix', at(16, 20), at(16, 45), []], ['grid rekey', at(16, 20), at(17, 0), []],
       ['batch 1', at(17, 0), at(17, 10), ['pf', 'gr']], ['put-back', at(17, 10), at(17, 30), ['b1']]])
@@ -488,7 +487,7 @@ describe('plan', () => {
       .toBe('gantt\ndateFormat YYYY-MM-DD HH:mm\naxisFormat %H:%M\na :a1, 2026-11-21 23:47, 8m\nb :c1, 2026-11-22 00:02, 2m')
   })
 
-  it('lays the agents over the plan: an overrun pushes what waits on it past the Target, and wakes', () => {
+  it('lays the agents over the plan: an overrun pushes what waits on it, and wakes', () => {
     const plan = parseGantt(gantt, at(16, 0))
     const agents: AgentFact[] = [
       { id: 'a1', name: 'Parser: fix', state: 'done', started: at(16, 20), ended: at(16, 40) },
@@ -501,31 +500,41 @@ describe('plan', () => {
     expect([pf!.state, gr!.state, gr!.late, b1!.state]).toEqual(['done', 'running', true, 'waiting'])
     expect(b1!.pStart).toBe(at(18, 50))
     expect(pb!.pEnd).toBe(at(19, 20))
-    expect([b1!.fitsTime, pb!.fitsTime]).toEqual([true, false])
     // One finished task cost 100k; grid rekey takes that, the plan prices batch 1 at 10k and put-back at 0.
     expect(p.context).toMatchObject({ used: 420_000, perTask: 100_000, needed: 110_000 })
-    // The schedule shows; only facts wake. A bar that doesn't fit is the chart's to show, not a wake.
+    // The schedule shows; only facts wake.
     expect([...scheduleEvents(p).keys()].sort()).toEqual(['plan-unplanned:a3'])
     // Keyed to the bar, so a re-post of the same plan wakes nothing new.
     expect([...scheduleEvents(projectPlan(plan, 2, agents, contextFacts(points, agents), at(18, 50))).keys()].sort())
       .toEqual([...scheduleEvents(p).keys()].sort())
     // The axis carries the context: measured up to now, projected after it in steps at the bars' ends.
     // Commands: one still running always shows; a finished one only when it spans enough of the chart.
-    const html = scheduleChart(p, { points, lanes: [{ id: 'c', label: 'core', who: 'orchestrator', at: at(18, 40), state: 'running' },
-      { id: 'b', label: 'build', who: 'orchestrator', at: at(17, 0), end: at(17, 30), state: 'passed' },
-      { id: 'g', label: 'git log', who: 'orchestrator', at: at(17, 0), end: at(17, 1), state: 'passed' }],
-      machine: { samples: [{ at: at(17, 0), to: at(17, 10), cpu: 0.9, mem: 0.25 }, { at: at(17, 10), to: at(17, 20), cpu: 0.3, mem: 0.5 }], memTotal: 64 * 2 ** 30 },
-      processes: [{ pid: 7, label: 'engine/main.mjs', cmd: 'node engine/main.mjs', start: at(18, 20), to: at(18, 50), peakMb: 910, peakCpu: 0.4, lastMb: 600, lastCpu: 0.2, open: true,
-        points: [{ at: at(18, 20), mb: 300, cpu: 0.4 }, { at: at(18, 30), mb: 910, cpu: 0.1 }, { at: at(18, 50), mb: 600, cpu: 0.2 }] },
-      { pid: 8, label: 'recogmem/mem.mjs', cmd: 'node recogmem/mem.mjs', start: at(18, 20), to: at(18, 45), peakMb: 2900, peakCpu: 0.3, lastMb: 2900, lastCpu: 0.1, open: false, points: [] },
-      { pid: 9, label: 'onnxrecog/ortrun.mjs', cmd: 'node onnxrecog/ortrun.mjs', start: at(18, 20), to: at(18, 40), peakMb: 6400, peakCpu: 0.18, lastMb: 6400, lastCpu: 0.18, open: true, points: [] }] })
-    expect(html).toContain('orchestrator: core')
-    expect(html).not.toContain('git log')
-    // What finished over half an hour ago folds into one line, drawn when asked for.
-    expect(html).not.toContain('orchestrator: build')
-    expect(html).toContain('▸ 1 earlier, finished')
-    const opened = scheduleChart(p, { points, lanes: [{ id: 'b', label: 'build', who: 'orchestrator', at: at(17, 0), end: at(17, 30), state: 'passed' }] }, true)
-    expect(opened).toContain('orchestrator: build')
+    // Commands: every command an agent ran, short ones too, merged into its busy stretches; the orchestrator first.
+    const runs = [{ id: 'c', label: 'core', who: 'orchestrator', at: at(18, 40), state: 'running' as const },
+      { id: 'd', label: 'git log', who: 'orchestrator', at: at(18, 39), end: at(18, 39) + 2000, state: 'passed' as const },
+      { id: 'b', label: 'build', who: 'reviewer', agent: 'k9', at: at(17, 0), end: at(17, 30), state: 'failed' as const }]
+    const activity = activityOf(runs, at(18, 50))
+    expect(activity.map(a => [a.who, a.spans.map(s => [s.n, s.open, s.last])])).toEqual([['reviewer', [[1, false, 'build']]], ['orchestrator', [[2, true, 'core']]]])
+    const html = scheduleChart(p, { points, activity,
+      machine: { samples: [{ at: at(17, 0), to: at(17, 10), cpu: 0.9, mem: 0.25 }, { at: at(17, 10), to: at(17, 20), cpu: 0.3, mem: 0.5 }], memTotal: 64 * 2 ** 30 } })
+    expect(html).toContain('data-tip="orchestrator: 2 commands, ')
+    // An agent quiet for half an hour folds into one line, drawn when asked for.
+    expect(html).not.toContain('data-agent="k9"')
+    expect(html).toMatch(/caret-tri"><svg[^]*?<\/span>1 quiet for 30 min/)
+    const opened = scheduleChart(p, { points, activity }, { earlier: true })
+    expect(opened).toContain('data-agent="k9"')
+    // Memory opens into what held it at the latest sample, the rest named so the rows add up to what was in use.
+    const memory = { at: at(18, 50), usedMb: 20_000, holders: [{ label: 'takeoff: vitest', n: 4, mb: 5000, project: true }, { label: 'Code.exe', n: 12, mb: 3000, project: false }] }
+    expect(scheduleChart(p, { points, memory, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } })).toContain('data-expand="memory"')
+    const mem = scheduleChart(p, { points, memory, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } }, { memory: true })
+    expect(mem).toContain('takeoff: vitest ×4')
+    expect(mem).toMatch(/>11\.7 GB<\/span>everything else/)
+    // CPU opens the same way, over the latest sample's span; its figure is the span's, so the rows add up to it.
+    const cpu = { from: at(18, 49), at: at(18, 50), busy: 0.8, holders: [{ label: 'takeoff: vitest', n: 4, share: 0.3, project: true }, { label: 'MsMpEng.exe', n: 1, share: 0.1, project: false }], rest: 0.15, brief: 0.25 }
+    const cpuHtml = scheduleChart(p, { points, cpu, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } }, { cpu: true })
+    expect(cpuHtml).toMatch(/>80%<\/span>CPU<span class="icon caret-tri open">/)
+    expect(cpuHtml).toMatch(/>30%<\/span>takeoff: vitest ×4/)
+    expect(cpuHtml).toMatch(/>25%<\/span>too brief to name/)
     // The gauges (agents running, CPU, memory) head apart from the runs that start and end.
     expect(html.split('<div class="gantt-sec">Load</div>').length).toBe(2)
     expect(html.split('<div class="gantt-sec">Commands</div>').length).toBe(2)
@@ -533,14 +542,6 @@ describe('plan', () => {
     // A gauge's figure is now; these samples ended long before, so it's unknown, and the tip keeps the peak.
     expect(html).toMatch(/title="peak 90%">–<\/span>CPU/)
     expect(html).toMatch(/title="peak 32\/64 GB">–<\/span>Memory/)
-    // A process carries its memory and CPU as two lines over its bar. Its figure is now, its peaks in the tip;
-    // one no longer sighted reads ended, and one the mirror stopped sampling reads unknown.
-    expect(html).toContain('<div class="gantt-sec">Processes <span class="gantt-sec-note">· this project\'s, over 500 MB or 10% CPU</span></div>')
-    expect(html).toMatch(/title="now; peak 910 MB, 40% CPU">600 MB 20%<\/span>engine\/main\.mjs/)
-    expect(html).toMatch(/title="last seen [^"]+; peak [^"]+">ended<\/span>recogmem\/mem\.mjs/)
-    expect(html).toMatch(/title="no sample since [^"]+">–<\/span>onnxrecog\/ortrun\.mjs/)
-    expect(html).toMatch(/<polyline class="mem" points="[^"]+"\/><polyline class="cpu"/)
-    expect(html).toMatch(/data-tip="[^"]+: 910 MB, 10% CPU"/)
     expect(html).toMatch(/<span class="gantt-tok" data-i="\d+" style="left:/)
     expect(html).toMatch(/gantt-tok proj[^>]*>~530k</)
     // The width lane: agents running as steps from the first one's start.
@@ -551,10 +552,10 @@ describe('plan', () => {
     expect(html).toContain('data-tip="Time box ends about ')
     // The same projection as text, for the agent: the ends, a line per bar still to run, the rest counted.
     const text = planLines(p, [{ id: 'c', label: 'core', who: 'orchestrator', at: at(18, 40), state: 'queued' }]).join('\n')
-    expect(text).toMatch(/^Plan v1, posted 2h 50m ago: ETA .*; Target .*\(20m past it\); context 420k now, ~530k at ETA \(priced by the plan; measured 100k a task over 1 finished\)\./)
+    expect(text).toMatch(/^Plan v1, posted 2h 50m ago: ETA .*; context 420k now, ~530k at ETA \(priced by the plan; measured 100k a task over 1 finished\)\./)
     expect(text).toMatch(/grid rekey +running, past its bar +/)
     expect(text).toContain('todos 1 of 3')
-    expect(text).toMatch(/put-back +waiting, doesn't fit the Target +.*\(\+1h 50m\) +~530k at its end/)
+    expect(text).toMatch(/put-back +waiting +.*\(\+1h 50m\) +~530k at its end/)
     expect(text).toContain('1 done: parser fix')
     expect(text).toContain('Commands: core (orchestrator) queued 10m.')
     // A failure is a line of its own, not the tail of what runs.
@@ -562,16 +563,16 @@ describe('plan', () => {
       .toBe('  Failed in the last hour: unit (grid rekey) at 06:35 PM.')
     expect(text).toContain('plan stale: 1 agent no bar names: stray work.')
     // Mid-turn, the plan's place is the turn's last message: plan stale waits for the turn to end.
-    expect([...scheduleEvents(p, false, true).keys()]).not.toContain('plan-unplanned:a3')
+    expect([...scheduleEvents(p, true).keys()]).not.toContain('plan-unplanned:a3')
   })
 
-  it('marks a bar ready once its dependencies are done, and wakes past the grace unless an ask is open', () => {
+  it('marks a bar ready once its dependencies are done: a status line, never a wake', () => {
     const plan = parseGantt('gantt\n fix :f, 16:00, 10m\n land :l, after f, 10m', at(16, 0))
     const agents: AgentFact[] = [{ id: 'a', name: 'fix', state: 'done', started: at(16, 0), ended: at(16, 10) }]
     const p = projectPlan(plan, 2, agents, undefined, at(16, 20))
-    expect(p.bars[1]).toMatchObject({ state: 'ready', readySince: at(16, 10), pStart: at(16, 20) })
-    expect([...scheduleEvents(p).keys()]).toEqual(['plan-ready:land'])
-    expect([...scheduleEvents(p, true).keys()]).toEqual([])
+    expect(p.bars[1]).toMatchObject({ state: 'ready', pStart: at(16, 20) })
+    expect([...scheduleEvents(p).keys()]).toEqual([])
+    expect(planLines(p).join('\n')).toMatch(/land +ready, not started/)
   })
 
   it('names an agent by the words that open its description, when they open no other', () => {
@@ -582,6 +583,11 @@ describe('plan', () => {
     // "Card 11" opens two, but another bar names one in full; "Look" opens two and names neither.
     expect(p.bars.map(b => [b.agent?.id, b.state])).toEqual([['a1', 'done'], ['a2', 'running'], ['a3', 'running'], [undefined, 'running']])
     expect(p.unplanned.map(a => a.id)).toEqual(['a4', 'a5'])
+    // A task spawned again under new words after its colon is one bar's later job: the latest wins.
+    const again = projectPlan(parseGantt('gantt\n evalreq158 :e, 16:00, 15m', at(16, 0)), 1, [
+      { id: 'j1', name: 'evalreq158: one evaluation request', state: 'done', started: at(16, 0), ended: at(16, 10) },
+      { id: 'j2', name: 'evalreq158: server builds evaluation request', state: 'running', started: at(16, 15) }], undefined, at(16, 20))
+    expect([again.bars[0]!.agent?.id, again.bars[0]!.state, again.unplanned]).toEqual(['j2', 'running', []])
   })
 
   it('finds only mermaid gantt fences in a reply', () => {
@@ -637,8 +643,16 @@ describe('plan', () => {
     expect(inProject('C:\\Code\\takeoff', 'node.exe C:\\Code\\takeoff\\tests\\x\\main.mjs --port 0')).toBe(true)
     expect(inProject('C:\\Code\\takeoff', 'node --require c:/code/takeoff/node_modules/vitest/index.js')).toBe(true)
     expect(inProject('C:\\Code\\takeoff', 'node C:\\Code\\takeoff-old\\main.mjs')).toBe(false)
-    expect(processLabel('node.exe C:\\Code\\takeoff\\engine-hosts\\51\\main.mjs --port 0')).toBe('51/main.mjs')
+    // A run's own folders carry digits, so every engine host is one kind of process.
+    expect(processLabel('node.exe C:\\Code\\takeoff\\engine-hosts\\2176-mx2xoec5\\2\\main.mjs --port 0')).toBe('engine-hosts/main.mjs')
     expect(processLabel('node --conditions node C:/Code/takeoff/node_modules/vitest/vitest.mjs run')).toBe('vitest')
     expect(processLabel('"C:\\Program Files\\rg.exe" -n x C:\\Code\\takeoff')).toBe('rg.exe')
+    // A child started by a relative path is the project's through its parent; a parent started after its child holds a reused pid.
+    const procs = [
+      { pid: 1, ppid: 0, start: 100_000, mb: 100, cmd: 'node C:\\Code\\takeoff\\tests\\bench\\runner\\need.mjs vitest' },
+      { pid: 2, ppid: 1, start: 101_000, mb: 300, cmd: 'node node_modules/vitest/vitest.mjs run' },
+      { pid: 3, ppid: 2, start: 102_000, mb: 300, cmd: 'node node_modules/vitest/vitest.mjs run' },
+      { pid: 4, ppid: 1, start: 500, mb: 900, cmd: 'Code.exe' }]
+    expect(groupProcesses(procs, ['C:\\Code\\takeoff']).map(g => [g.label, g.n, g.mb])).toEqual([['runner/need.mjs', 1, 100], ['vitest', 2, 600]])
   })
 })

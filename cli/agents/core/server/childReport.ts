@@ -26,11 +26,12 @@ export function* sessionsWithChildren<E>(adapter: AgentAdapter<E>, cwd: string):
   for (const f of files) {
     const kids = adapter.listChildren(cwd, f.sessionId)
     if (!kids.length) continue
-    yield withState(adapter, cwd, f.sessionId, f.file, kids)
+    yield childrenWithState(adapter, cwd, f.sessionId, f.file, kids)
   }
 }
 
-function withState<E>(adapter: AgentAdapter<E>, cwd: string, sessionId: string, file: string | undefined, kids: ChildTranscript[]): SessionChildren {
+/** A session's children, each with its state: a child of a dead process is finished, whatever its tail shows. */
+export function childrenWithState<E>(adapter: AgentAdapter<E>, cwd: string, sessionId: string, file: string | undefined, kids: ChildTranscript[]): SessionChildren {
   const live = sessionLive(adapter, sessionId, cwd, file)
   return { sessionId, live, file, children: kids.map(c => ({ ...c, state: childState(c, live) })) }
 }
@@ -53,7 +54,7 @@ export function sessionToWatch<E>(adapter: AgentAdapter<E>, cwd: string): { sess
 /** One session's children as they stand now, read afresh. */
 export function sessionChildren<E>(adapter: AgentAdapter<E>, cwd: string, sessionId: string): SessionChildren {
   const file = adapter.listSessionFiles(cwd).find(f => f.sessionId === sessionId)?.file
-  return withState(adapter, cwd, sessionId, file, adapter.listChildren?.(cwd, sessionId) ?? [])
+  return childrenWithState(adapter, cwd, sessionId, file, adapter.listChildren?.(cwd, sessionId) ?? [])
 }
 
 /** The children of one session a query names: an exact id, else an id prefix or a case-insensitive
@@ -113,10 +114,10 @@ export function readOutput(file: string): string | undefined {
 
 export interface ChildPlanFacts { runStart?: number; boxMs?: number; todos?: { done: number; total: number } }
 /** What the schedule needs of the children (TB-Agent-Schedule.md), from the digests Status keeps, so no
- *  child is read twice: each one's runs for the checks lane; when its latest run started (a follow-up to a
+ *  child is read twice: each one's runs for the checks lane and for its activity row; when its latest run started (a follow-up to a
  *  finished agent is a new job, as it is a new time box) and that run's box; and its own todo list's
  *  progress, where it keeps one. */
-export function childSchedule<E>(adapter: AgentAdapter<E>, cwd: string, rows: ChildRow[], live: boolean, now: number): { lanes: Lane[]; facts: Map<string, ChildPlanFacts> } {
+export function childSchedule<E>(adapter: AgentAdapter<E>, cwd: string, rows: ChildRow[], live: boolean, now: number): { lanes: Lane[]; runs: (Lane & { agent: string })[]; facts: Map<string, ChildPlanFacts> } {
   const got = rows.map(c => ({ c, d: digestOf(adapter, c.file, cwd, c.id).d }))
   const todosOf = (d: Digest) => {
     const list = [...d.calls].reverse().find(x => Array.isArray(x.input?.todos))?.input.todos as { status?: string }[] | undefined
@@ -124,6 +125,7 @@ export function childSchedule<E>(adapter: AgentAdapter<E>, cwd: string, rows: Ch
   }
   return {
     lanes: got.flatMap(({ c, d }) => laneRuns(d.calls, now, live, c.state === 'running', readOutput).map(r => ({ ...r, who: childName(c) }))),
+    runs: got.flatMap(({ c, d }) => laneRuns(d.calls, now, live, c.state === 'running', readOutput, 0).map(r => ({ ...r, who: childName(c), agent: c.id }))),
     facts: new Map(got.map(({ c, d }) => [c.id, { runStart: d.runStart, boxMs: d.boxMs, todos: todosOf(d) }])),
   }
 }

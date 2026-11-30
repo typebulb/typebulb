@@ -135,8 +135,12 @@ export class Root extends Component implements IRoot {
   openChild(id: string) { void this.childrenPill.openChild(id) }
   get threads(): TagThread[] { return this.boardPill.threads }
   askRow(t: TagThread) { return this.boardPill.asks.view(t) }
-  leaveBoard() { if (this.boardPill.viewing) this.boardPill.setViewing(false) }
-  leaveSchedule() { if (this.schedulePill.viewing) this.schedulePill.setViewing(false) }
+  // One view over the transcript at a time: whatever opens (a view, a child) leaves the others.
+  leaveViews(except?: unknown) {
+    if (this.boardPill !== except && this.boardPill.viewing) this.boardPill.setViewing(false)
+    if (this.schedulePill !== except && this.schedulePill.viewing) this.schedulePill.setViewing(false)
+  }
+
 
   async init() {
     const i = await tb.server.info()

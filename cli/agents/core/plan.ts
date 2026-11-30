@@ -1,13 +1,11 @@
 // The schedule (TB-Agent-Schedule.md): the orchestrator's plan, the latest mermaid gantt in its
 // replies, projected against what its agents and the clock say. Pure and harness-neutral, so the
 // mirror's view, `typebulb status` and babysit read one projection.
-import { formatDuration as mins, formatTokens as tokens } from './format.js'
-import { clock } from './childStatus.js'
+import { clock, formatDuration as mins, formatTokens as tokens } from './format.js'
 import type { LaneRun } from './childStatus.js'
 
 const MIN = 60_000
 const HALF_DAY = 12 * 60 * MIN
-const READY_GRACE_MS = 5 * MIN
 
 /** One bar as planned. `deps` are the keys it waits on: its `after` ids, or the bar before it when it
  *  gives no start of its own. */
@@ -17,10 +15,10 @@ export interface Bar {
   start: number; end: number
   deps: string[]
 }
-/** A posted plan. `target` is the `Target` milestone, the time end. `costs` and `defaultCost` are what
+/** A posted plan. `costs` and `defaultCost` are what
  *  the orchestrator expects bars to cost its context, from `%% cost 20k` (every bar) and
  *  `%% cost v 5k, cl 80k` (bars by id): an expectation, like a bar's duration, which only it can give. */
-export interface Plan { at: number; bars: Bar[]; target?: number; costs: Map<string, number>; defaultCost?: number; errors: string[] }
+export interface Plan { at: number; bars: Bar[]; costs: Map<string, number>; defaultCost?: number; errors: string[] }
 
 type StartSpec = { at: number } | { after: string[] } | { prev: true }
 type EndSpec = { ms: number } | { at: number } | { until: string }
@@ -163,7 +161,6 @@ export function parseGantt(text: string, postedAt: number): Plan {
     const t = resolve(i)
     if (!t) return
     const milestone = r.tags.has('milestone')
-    if (milestone && /^target$/i.test(r.title)) { plan.target = t.start; return }
     plan.bars.push({ key: r.key, id: r.id, title: r.title, section: r.section, done: r.tags.has('done'), active: r.tags.has('active'), milestone,
       start: t.start, end: milestone ? t.start : t.end, deps: t.deps })
   })
@@ -183,12 +180,12 @@ export type BarState = 'done' | 'running' | 'failing' | 'stopped' | 'ready' | 'w
  *  everything after it; `late` is a bar still running past when it was due. */
 export interface ProjectedBar extends Bar {
   agent?: AgentFact; state: BarState; late: boolean
-  pStart: number; pEnd: number; readySince?: number
-  fitsTime: boolean; tokensAtEnd?: number
+  pStart: number; pEnd: number
+  tokensAtEnd?: number
 }
 export interface Projection {
   plan: Plan; version: number; now: number; bars: ProjectedBar[]
-  eta?: number; slack?: number
+  eta?: number
   context?: { used: number; perTask?: number; tasks: number; needed?: number }
   unplanned: AgentFact[]; agents: AgentFact[]
 }
@@ -198,20 +195,28 @@ export interface Projection {
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 const finished = (s: BarState) => s === 'done' || s === 'stopped'
 
-/** The plan against the agents and the clock. A bar names its agent by title, or by the words that
- *  open one agent's description alone ("Card 12" for "Card 12: the types row"), agents another bar
- *  names in full aside. An agent's real start and end replace the plan's, a bar not started cannot
- *  start before now, and every bar waits for its
+/** The plan against the agents and the clock. A bar names its agent by title, by the words before its
+ *  description's first colon (a task's jobs, run one after another: the latest wins), or by the words
+ *  that open one agent's description alone ("Card 11" for "Card 11 measure: populations"), agents
+ *  another bar names in full aside. An agent's real start and end replace the plan's, a bar not started
+ *  cannot start before now, and every bar waits for its
  *  dependencies' projected ends. Each remaining bar costs its context in order of its end: what the
  *  plan says it costs, else the measured cost per task; with neither, the end is not projected. */
 export function projectPlan(plan: Plan, version: number, agents: AgentFact[], ctx: ContextFacts | undefined, now: number): Projection {
   const named = new Map<string, AgentFact>()
-  for (const a of [...agents].sort((x, y) => (x.started ?? 0) - (y.started ?? 0))) named.set(norm(a.name), a)   // the latest of a name wins
   const titles = new Set(plan.bars.map(b => norm(b.title)))
+  const heads = new Map<string, AgentFact[]>()
+  for (const a of [...agents].sort((x, y) => (x.started ?? 0) - (y.started ?? 0))) {
+    named.set(norm(a.name), a)   // the latest of a name wins
+    const colon = a.name.indexOf(':'), head = colon < 0 || titles.has(norm(a.name)) ? '' : norm(a.name.slice(0, colon))
+    if (head) heads.set(head, [...heads.get(head) ?? [], a])
+  }
+  // A task re-spawned under new words after its colon keeps its bar; agents under one head running together are different tasks.
+  const jobOf = (t: string) => { const js = heads.get(t); return js?.slice(0, -1).every(a => a.state === 'done' || a.state === 'stopped') ? js.at(-1) : undefined }
   const agentOf = (title: string) => {
     const t = norm(title)
     const opens = t ? [...named.keys()].filter(n => n.startsWith(t + ' ') && !titles.has(n)) : []
-    return named.get(t) ?? (opens.length === 1 ? named.get(opens[0]!) : undefined)
+    return named.get(t) ?? jobOf(t) ?? (opens.length === 1 ? named.get(opens[0]!) : undefined)
   }
   const byKey = new Map(plan.bars.map(b => [b.key, b]))
   const memo = new Map<string, ProjectedBar>()
@@ -226,7 +231,7 @@ export function projectPlan(plan: Plan, version: number, agents: AgentFact[], ct
     const depsDone = deps.every(d => d.state === 'done')
     const dur = b.end - b.start
     const agent = b.milestone ? undefined : agentOf(b.title)
-    let pStart = b.start, pEnd = b.end, due = b.end, state: BarState, late = false, readySince: number | undefined
+    let pStart = b.start, pEnd = b.end, due = b.end, state: BarState, late = false
     if (agent) {
       pStart = agent.started ?? b.start
       due = pStart + dur
@@ -238,10 +243,9 @@ export function projectPlan(plan: Plan, version: number, agents: AgentFact[], ct
     else {
       const from = Math.max(b.start, depsEnd)
       pStart = Math.max(from, now); pEnd = due = pStart + dur
-      if (depsDone && from <= now) { state = 'ready'; readySince = from } else state = 'waiting'
+      state = depsDone && from <= now ? 'ready' : 'waiting'
     }
-    const out: ProjectedBar = { ...b, agent, state, late, pStart, pEnd, readySince,
-      fitsTime: finished(state) || plan.target === undefined || pEnd <= plan.target }
+    const out: ProjectedBar = { ...b, agent, state, late, pStart, pEnd }
     memo.set(b.key, out)
     return out
   }
@@ -262,7 +266,6 @@ export function projectPlan(plan: Plan, version: number, agents: AgentFact[], ct
   const barred = new Set(bars.flatMap(b => b.agent ? [norm(b.agent.name)] : []))
   return {
     plan, version, now, bars, eta,
-    slack: eta !== undefined && plan.target !== undefined ? plan.target - eta : undefined,
     context,
     unplanned: agents.filter(a => (a.state === 'running' || a.state === 'failing') && !barred.has(norm(a.name))),
     agents,
@@ -282,20 +285,39 @@ export function contextFacts(points: ContextFacts['points'], agents: AgentFact[]
 
 /** A run on the checks lane; `who` is the agent's name, or `orchestrator`. */
 export type Lane = LaneRun & { who: string }
+/** One agent's commands (the orchestrator's too) as busy stretches: runs within ACTIVITY_GAP_MS of each other
+ *  merge, so hundreds of short commands draw as a few marks. `n` commands, `open` while
+ *  one still runs, `last` the latest one's label. */
+export interface Activity { who: string; agent?: string; spans: { at: number; end: number; n: number; open: boolean; last: string }[] }
+export const ACTIVITY_GAP_MS = 60_000
+export function activityOf(runs: (LaneRun & { who: string; agent?: string })[], now: number): Activity[] {
+  const by = new Map<string, Activity>()
+  for (const r of [...runs].sort((x, y) => x.at - y.at)) {
+    const a = by.get(r.who) ?? by.set(r.who, { who: r.who, agent: r.agent, spans: [] }).get(r.who)!
+    const end = r.end ?? now, last = a.spans.at(-1)
+    if (last && r.at - last.end <= ACTIVITY_GAP_MS)
+      Object.assign(last, { end: Math.max(last.end, end), n: last.n + 1, open: last.open || r.end === undefined, last: r.label })
+    else a.spans.push({ at: r.at, end, n: 1, open: r.end === undefined, last: r.label })
+  }
+  return [...by.values()]
+}
 /** Everything the schedule reads, gathered on the server: the plans as posted, the agents, the
  *  context, and the checks lane. */
 /** The machine's CPU and memory in use, as shares of the whole, each sample from `at` to `to`. */
 export interface MachineFacts { samples: { at: number; to: number; cpu: number; mem: number }[]; memTotal: number }
-/** When a project's process counts as heavy: past this memory, or this share of the CPU in two samples running. */
-export const HEAVY_MB = 500
-export const HEAVY_CPU = 0.10
-export const sizeText = (mb: number) => mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`
-/** A heavy process whose command line names the project's folder: from its start to its last sighting,
- *  `open` while the latest sample still saw it, with its memory (MB) and CPU share at its peak, at its last
- *  sighting, and at each sighting. */
-export interface ProcessRun { pid: number; label: string; cmd: string; start: number; to: number; peakMb: number; peakCpu: number; lastMb: number; lastCpu: number; open: boolean; points: { at: number; mb: number; cpu: number }[] }
+/** A group of the project's processes holding much memory: what it runs, how many, and their memory together (MB). */
+export interface HeldGroup { label: string; n: number; mb: number }
+/** What held the machine's memory at one sample: the biggest holders (the project's processes by what they run,
+ *  other programs by name), each with how many processes and their memory (MB), and the memory in use then. */
+export interface MemoryFacts { at: number; usedMb: number; holders: { label: string; n: number; mb: number; project: boolean }[] }
+/** What used the machine's CPU over one sample's span (`from` to `at`), as shares of the machine: the meter's `busy`,
+ *  the busiest holders, the `rest` seen, and the `brief` part no listing saw; holders, rest and brief add up to busy. */
+export interface CpuFacts { from: number; at: number; busy: number; holders: { label: string; n: number; share: number; project: boolean }[]; rest: number; brief: number }
+/** Whether a sampled figure is the present: a mirror samples every few seconds, so one older than a minute
+ *  is unknown now. */
+export const current = (sampledTo: number, now: number) => sampledTo >= now - MIN
 // `machine` and `processes` only from the mirror, which samples while it runs.
-export interface ScheduleFacts { plans: { at: number; text: string }[]; agents: AgentFact[]; context: ContextFacts; lanes: Lane[]; machine?: MachineFacts; processes?: ProcessRun[] }
+export interface ScheduleFacts { plans: { at: number; text: string }[]; agents: AgentFact[]; context: ContextFacts; lanes: Lane[]; activity: Activity[]; machine?: MachineFacts; held?: HeldGroup[]; memory?: MemoryFacts; cpu?: CpuFacts }
 
 /** The plan's versions: a fence posted again word for word (a compaction carries a reply forward) is
  *  the same version. */
@@ -310,30 +332,21 @@ export function latestProjection(f: ScheduleFacts, now: number): Projection | un
   return last && projectPlan(parseGantt(last.text, last.at), versions.length, f.agents, f.context, now)
 }
 
-/** What wakes the orchestrator about its plan (`typebulb babysit`): facts only, never a judgment of the
- *  plan. The schedule shows; the project holds what throughput needs (a task's width, the ready work's
- *  value), so a "doesn't fit" or an idle stretch is for the chart and the status lines, not a wake. Each is
- *  keyed to its bar's title, so a re-posted plan doesn't wake again for what already did. `ready, not
- *  started` and `plan stale` are contract phrases. An open ask holds the ready wake back: the work waits on
- *  the owner. `plan stale` waits while the orchestrator is mid-turn, since the turn's last message is where
- *  its plan goes. */
-export function scheduleEvents(p: Projection, openAsks = false, midTurn = false): Map<string, string> {
+/** What wakes the orchestrator about its plan (`typebulb babysit`): agents running that no bar names, a
+ *  fact, never a judgment of the plan. The schedule shows; a bar ready, not started is
+ *  for the chart and the status lines, since a ready bar's wake was mostly a bar no agent matched. Keyed to
+ *  the agents, so a re-posted plan doesn't wake again. `plan stale` is a contract phrase, and it waits while
+ *  the orchestrator is mid-turn, since the turn's last message is where its plan goes. */
+export function scheduleEvents(p: Projection, midTurn = false): Map<string, string> {
   const out = new Map<string, string>()
-  for (const b of p.bars) {
-    if (finished(b.state) || b.milestone) continue
-    const bar = norm(b.title)
-    if (b.state === 'ready' && !openAsks && p.now - b.readySince! >= READY_GRACE_MS)
-      out.set(`plan-ready:${bar}`, `Schedule: "${b.title}" is ready, not started, since ${clock(b.readySince!)}.`)
-  }
   const un = p.unplanned
   if (un.length && !midTurn) out.set(`plan-unplanned:${un.map(a => a.id).sort().join(',')}`,
     `Schedule: plan stale: ${un.length} agent${un.length === 1 ? '' : 's'} no bar names: ${un.map(a => a.name).join(', ')}.`)
   return out
 }
 
-/** A bar's state in the wakes' words: `past its bar` and `doesn't fit` are contract phrases here too. */
-export const barWord = (b: ProjectedBar) => [b.state === 'ready' ? 'ready, not started' : b.state, b.late ? 'past its bar' : '',
-  b.fitsTime ? '' : "doesn't fit the Target"].filter(Boolean).join(', ')
+/** A bar's state in the wakes' words: `past its bar` is a contract phrase here too. */
+export const barWord = (b: ProjectedBar) => [b.state === 'ready' ? 'ready, not started' : b.state, b.late ? 'past its bar' : ''].filter(Boolean).join(', ')
 
 /** What the context projection rests on: the plan's own prices, the measured cost per task, or both. */
 export function costBasis(p: Projection): string {
@@ -368,9 +381,7 @@ export function widthSteps(agents: AgentFact[], from: number, now: number): [num
  *  run (where it sits now against the plan, and the context at its end), the finished ones counted,
  *  the checks lane summed up, and whatever else babysit would wake on. */
 export function planLines(p: Projection, lanes: Lane[] = []): string[] {
-  const t = p.plan.target
-  const ends = [p.eta !== undefined ? `ETA ${clock(p.eta)}` : 'no bars',
-    t === undefined ? '' : `Target ${clock(t)} (${p.slack! >= 0 ? `${mins(p.slack!)} slack` : `${mins(-p.slack!)} past it`})`].filter(Boolean)
+  const ends = [p.eta !== undefined ? `ETA ${clock(p.eta)}` : 'no bars']
   const c = p.context
   if (c) ends.push(`context ${tokens(c.used)} now, ${c.needed !== undefined ? `~${tokens(c.used + c.needed)} at ETA` : 'the end not projected'} (${costBasis(p)})`)
   const out = [`Plan v${p.version}, posted ${mins(p.now - p.plan.at)} ago: ${ends.join('; ')}.`]
@@ -389,6 +400,6 @@ export function planLines(p: Projection, lanes: Lane[] = []): string[] {
   const failed = lanes.filter(l => l.state === 'failed' && (l.end ?? p.now) >= p.now - HOUR).map(l => `${name(l)} at ${clock(l.end ?? l.at)}`)
   if (going.length) out.push(`  Commands: ${listed(going)}.`)
   if (failed.length) out.push(`  Failed in the last hour: ${listed(failed)}.`)
-  for (const [k, v] of scheduleEvents(p, true)) if (k.startsWith('plan-unplanned:')) out.push(`  ${v.replace(/^Schedule: /, '')}`)
+  for (const v of scheduleEvents(p).values()) out.push(`  ${v.replace(/^Schedule: /, '')}`)
   return out
 }

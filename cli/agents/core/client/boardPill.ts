@@ -3,6 +3,7 @@ import { StatusPill } from './statusPill.js'
 import { BoardView } from './boardView.js'
 import { AskActions } from './askActions.js'
 import { closeChip } from './ui.js'
+import { viewInUrl } from './util.js'
 import type { TagThread } from '../tags.js'
 
 // Status-bar board pill (TB-Agent-Board.md): the attached session's open asks, counted. Presence is
@@ -42,10 +43,11 @@ export class BoardPill extends StatusPill {
 
   setViewing(on: boolean) {
     // Back to the transcript at its tail, as leaving a child does; a reveal after this re-aims it.
-    if (on) this.parent.leaveSchedule()
+    if (on) this.parent.leaveViews(this)
     else this.parent.messageList.stickToBottomNextRender()
     this.viewing = on
     this.board.show(on)
+    viewInUrl('board', on)
     this.update()
   }
 

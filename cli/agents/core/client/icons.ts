@@ -62,3 +62,8 @@ export const icon = (name: IconName, cls: string | string[] = '') =>
     // childless factories, and onMounted is the one hook that sees the real element.
     onMounted: (el: Element) => { el.innerHTML = svgFor(name) },
   }, '')
+
+/** The disclosure triangle every collapsible uses, rotated open by CSS (.caret-tri); as markup for the
+ *  views built as HTML strings (the schedule's chart). Never a text glyph: ▸ renders minute and uneven. */
+export const caret = (open: boolean) => icon('caret', ['caret-tri', open ? 'open' : ''])
+export const caretHtml = (open: boolean) => `<span class="icon caret-tri${open ? ' open' : ''}">${svgFor('caret')}</span>`

@@ -6,6 +6,10 @@ export const asStr = (v: unknown): string | undefined => (typeof v === 'string' 
 
 export const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '')
 
+export const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+export const percent = (share: number) => `${Math.round(share * 100)}%`
+export const sizeText = (mb: number) => mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`
+
 export function formatTokens(n: number): string {
   if (n < 1000) return `${n}`
   if (n < 10_000) return `${(n / 1000).toFixed(1)}k`

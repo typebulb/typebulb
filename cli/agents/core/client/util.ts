@@ -27,6 +27,16 @@ export function truncate(s: string, max: number): string {
 // original path for launch + display, this is only the key.
 export function pathKey(p: string): string { return p.replace(/\\/g, '/').toLowerCase() }
 
+/** Keep an open view (`?view=board`, `?view=schedule`) in the page's URL, so a reload (a restarted server
+ *  reloads every page) reopens it. */
+export function viewInUrl(view: string, on: boolean) {
+  const url = new URL(location.href)
+  if (on) url.searchParams.set('view', view)
+  else if (url.searchParams.get('view') === view) url.searchParams.delete('view')
+  else return
+  history.replaceState(history.state, '', url)
+}
+
 // A bulb's display name from its path: the basename minus the `.bulb.md` suffix.
 export function bulbBasename(p: string): string {
   return basename(p).replace(/\.bulb\.md$/, '')

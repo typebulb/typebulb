@@ -1,9 +1,9 @@
 import { Component, div, span, a } from 'domeleon'
-import { formatDuration as mins } from '../format.js'
+import { clock, formatDuration as mins } from '../format.js'
 import { copyText } from './copyButton.js'
 import {
   statusText, stateParts, timeSplit, editedLine, commandsLine, lookupsLine, filesLine, commandsShown, moreLine, quietRuns, quietRunsLine, groupTags,
-  outcomeOf, readShown, clock,
+  outcomeOf, readShown,
   type StatusReport, type CommandGroup, type Run,
 } from '../childStatus.js'
 

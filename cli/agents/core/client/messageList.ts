@@ -1,5 +1,5 @@
 import { Component, div, span, a, img, pre, details, summary, type HValues } from 'domeleon'
-import { icon } from './icons.js'
+import { icon, caret } from './icons.js'
 import type { ServerEvent, Tool, Msg, IRoot } from './types.js'
 import { renderMarkdown, userMarkdown, splitBulbSegments, mdPlain, type PlanFolds } from './markdown.js'
 import { CopyButton } from './copyButton.js'
@@ -8,12 +8,11 @@ import { InlineBulb } from './inlineBulb.js'
 import { stripFrontmatter, bulbName } from '../../../src/render.js'
 import { supersededFlags, chainPositions } from './chains.js'
 import { turnClassFor } from './util.js'
-import { asStr, displayPath, toolSummary, toolDisplayName } from '../format.js'
+import { asStr, clock, displayPath, toolSummary, toolDisplayName } from '../format.js'
 import { stuckToBottom } from './ui.js'
 import { PASTE_DIR, PASTE_IMAGE_MIME, childName, childOpenTip } from '../events.js'
 import { tagsIn, splitAtAsks, type AskPart } from '../tags.js'
 import { chosenView } from './askActions.js'
-import { clock } from '../childStatus.js'
 import { ganttFences, planVersions } from '../plan.js'
 
 const PASTE_MENTION_RE = new RegExp(
@@ -33,7 +32,6 @@ function oneLine(s: string): string {
 
 // The one disclosure triangle every collapsible renders (a custom icons.ts glyph — SVG, not a font
 // glyph: glyphs centre unpredictably); open is the same shape rotated by CSS.
-const caret = (open: boolean) => icon('caret', ['caret-tri', open ? 'open' : ''])
 // The abandoned-branch mark — icons.ts's custom ⊘ (the stub is still a fork; its mark says dropped).
 const forkIcon = () => icon('abandoned', 'fork-icon')
 

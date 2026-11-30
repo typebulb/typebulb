@@ -1,31 +1,34 @@
 import { execFile } from 'child_process'
 import { realpathSync } from 'fs'
-import { cpus } from 'os'
-import { clock } from '../childStatus.js'
-import { HEAVY_CPU, HEAVY_MB, sizeText, type ProcessRun } from '../plan.js'
-import { windowFile } from './history.js'
+import { cpus, freemem, totalmem } from 'os'
+import { clock, sizeText } from '../format.js'
+import { current, type CpuFacts, type HeldGroup, type MemoryFacts } from '../plan.js'
+import { loadMeter } from './machine.js'
 import { plural } from './text.js'
 
-// The project's heavy processes for the schedule and `typebulb status` (TB-Agent-Schedule.md): every
-// process whose command line names the project's folder, which catches what a runner or an engine
-// starts on its own, out of every transcript's sight. Heavy: past HEAVY_MB or HEAVY_CPU of the machine.
+// The project's processes by memory, for `typebulb status`, babysit and one line of the schedule
+// (TB-Agent-Schedule.md), grouped by what they run. Memory only: a runner's CPU comes in bursts from processes
+// that live seconds, which no sampling reads truly. A process is the project's when its command line names the
+// project's folder or an ancestor's does, which catches what a runner starts by a relative path (vitest's
+// workers, a test's browser).
 
-const EVERY_MS = 30_000
-const WINDOW_MS = 12 * 60 * 60_000
+const EVERY_MS = 15_000
+// Heavy, for status and babysit: a group past this together.
+const HEAVY_MB = 500
+// Held, for the schedule's line: memory a run has left this large is worth the owner's eye.
+const HELD_MB = 2048
 // ps dates a process from its elapsed time, which wobbles by a second between samples.
 const SAME_START_MS = 5_000
-// A process's usage graph draws at most this many points, each the peak of those it stands for.
-const MAX_POINTS = 120
 
-interface Proc { pid: number; start: number; mb: number; cpuMs: number; cmd: string }
-// One sighting of a process that has been heavy, as the history file keeps it: every project a mirror
-// watches, in one file. Once heavy, a process is followed for the rest of its life, so its graph runs on.
-interface Seen { root: string; pid: number; start: number; at: number; mb: number; cpu: number; cmd: string; heavy?: boolean }
+export interface Proc { pid: number; ppid: number; name: string; start: number; mb: number; cpuMs: number; cmd: string }
+/** The project's processes running one thing: how many, their memory together, the oldest one's start,
+ *  and one of their command lines. */
+export interface Group { root: string; label: string; n: number; mb: number; start: number; cmd: string }
 
 const run = (file: string, args: string[]) => new Promise<string>(resolve =>
   execFile(file, args, { windowsHide: true, maxBuffer: 64 << 20, timeout: 20_000 }, (err, out) => resolve(err ? '' : out)))
 
-const PS = "Get-CimInstance Win32_Process | Where-Object CommandLine | ForEach-Object { [pscustomobject]@{ p = $_.ProcessId; "
+const PS = "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = $_.ProcessId; q = $_.ParentProcessId; n = $_.Name; "
   + "s = [long]($_.CreationDate.ToUniversalTime() - [datetime]'1970-01-01').TotalMilliseconds; m = [long]$_.WorkingSetSize; "
   + "c = [long]($_.UserModeTime + $_.KernelModeTime); a = $_.CommandLine } } | ConvertTo-Json -Compress"
 
@@ -35,17 +38,17 @@ const clockMs = (s: string) => {
   return (Number(d) * 86_400 + rest!.split(':').reduce((n, p) => n * 60 + Number(p), 0)) * 1000
 }
 
-/** Every process with a command line: when it started, its memory, and the CPU time it has used. */
+/** Every process: its name, its parent, when it started, its memory, and the CPU time it has used. */
 export async function listProcesses(): Promise<Proc[]> {
   if (process.platform === 'win32') {
-    let rows: { p: number; s: number; m: number; c: number; a: string }[] = []
+    let rows: { p: number; q: number; n: string; s: number; m: number; c: number; a: string | null }[] = []
     try { const j = JSON.parse(await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS]) || '[]'); rows = Array.isArray(j) ? j : [j] } catch {}
-    return rows.map(r => ({ pid: r.p, start: r.s, mb: r.m / 2 ** 20, cpuMs: r.c / 10_000, cmd: r.a }))
+    return rows.map(r => ({ pid: r.p, ppid: r.q, name: r.n, start: r.s, mb: r.m / 2 ** 20, cpuMs: r.c / 10_000, cmd: r.a ?? '' }))
   }
   const now = Date.now()
-  return (await run('ps', ['-axww', '-o', 'pid=,rss=,time=,etime=,command='])).split('\n').flatMap(l => {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(l)
-    return m ? [{ pid: Number(m[1]), start: now - clockMs(m[4]!), mb: Number(m[2]) / 1024, cpuMs: clockMs(m[3]!), cmd: m[5]! }] : []
+  return (await run('ps', ['-axww', '-o', 'pid=,ppid=,rss=,time=,etime=,command='])).split('\n').flatMap(l => {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(l)
+    return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), name: m[6]!.split(/\s/)[0]!.split('/').pop()!, start: now - clockMs(m[5]!), mb: Number(m[3]) / 1024, cpuMs: clockMs(m[4]!), cmd: m[6]! }] : []
   })
 }
 
@@ -61,29 +64,59 @@ export function inProject(root: string, cmd: string): boolean {
   return false
 }
 
-/** A process by what it runs: its script's folder and name, else the package it runs, else the program. */
+/** What a process runs: its script's name under the nearest folder whose name has no digit (a run's own
+ *  folder, `engine-hosts/2176-mx2xoec5/2`, would split one kind of process into many), else the package
+ *  it runs, else the program. */
 export function processLabel(cmd: string): string {
   const toks = (cmd.match(/"[^"]*"|\S+/g) ?? []).map(t => t.replace(/^"|"$/g, '').replace(/\\/g, '/'))
   const files = toks.slice(1).filter(t => !t.startsWith('-') && /\.(m?js|cjs|m?ts)$/i.test(t))
-  const own = files.find(f => !f.includes('/node_modules/'))
-  if (own) return own.split('/').slice(-2).join('/')
-  const pkg = files.map(f => /\/node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(f)?.[1]).find(Boolean)
+  const own = files.find(f => !/(^|\/)node_modules\//.test(f))
+  if (own) {
+    const parts = own.split('/'), name = parts.pop()!, dir = parts.reverse().find(s => s && !/\d/.test(s) && !s.endsWith(':'))
+    return dir ? `${dir}/${name}` : name
+  }
+  const pkg = files.map(f => /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(f)?.[1]).find(Boolean)
   return pkg ?? toks[0]?.split('/').pop() ?? cmd.slice(0, 40)
 }
 
-// A share of the machine's CPU between two listings.
-const cpuShare = (a: Proc | undefined, b: Proc, wallMs: number) =>
-  a && wallMs > 0 ? Math.max(0, (b.cpuMs - a.cpuMs) / wallMs / cpus().length) : 0
+/** Each process that is one of `roots`', with that root: its command line names it, or an ancestor's does.
+ *  Typebulb's own processes and what they start are no project's. */
+export function projectProcesses(procs: Proc[], roots: string[]): Map<Proc, string> {
+  const byPid = new Map(procs.map(p => [p.pid, p]))
+  const memo = new Map<number, string | null>()
+  const rootOf = (p: Proc): string | null => {
+    if (memo.has(p.pid)) return memo.get(p.pid)!
+    memo.set(p.pid, null)   // a cycle reads as none
+    const parent = byPid.get(p.ppid)
+    // A parent started after its child holds a reused pid: it is not the parent.
+    const r = ours(p) ? null : roots.find(x => inProject(x, p.cmd)) ?? (parent && parent.start <= p.start + SAME_START_MS ? rootOf(parent) : null)
+    memo.set(p.pid, r)
+    return r
+  }
+  const out = new Map<Proc, string>()
+  for (const p of procs) { const r = rootOf(p); if (r) out.set(p, r) }
+  return out
+}
 
-const history = windowFile<Seen>('processes.jsonl', WINDOW_MS)
+/** The project's processes grouped by root and what they run. */
+export function groupProcesses(procs: Proc[], roots: string[]): Group[] {
+  const out = new Map<string, Group>()
+  for (const [p, root] of projectProcesses(procs, roots)) {
+    const label = processLabel(p.cmd), key = `${root}\0${label}`
+    const g = out.get(key) ?? { root, label, n: 0, mb: 0, start: p.start, cmd: p.cmd }
+    out.set(key, { ...g, n: g.n + 1, mb: g.mb + p.mb, start: Math.min(g.start, p.start) })
+  }
+  return [...out.values()]
+}
+
+const isHeavy = (g: Group) => g.mb >= HEAVY_MB
+
 const roots = new Set<string>()
-let seen: Seen[] = []
-// Heavy on one reading. The sampler asks HEAVY_CPU of two readings running, so a burst at startup doesn't count.
-const isHeavy = (s: { mb: number; cpu: number }) => s.mb >= HEAVY_MB || s.cpu >= HEAVY_CPU
-// A process seen heavy, which the sampler then follows for the rest of its life.
-const followed = (pid: number, start: number) => seen.some(s => s.pid === pid && Math.abs(s.start - start) < SAME_START_MS && s.heavy)
-let warm = new Set<number>()   // pids past HEAVY_CPU in the last sample
-let prev = new Map<number, Proc>(), prevAt = 0, lastAt = 0, busy = false
+// The latest listing, its project groups, the memory in use when it was taken (MB), and the CPU over the span
+// since the listing before: each process's share, and the machine meter's over the same span.
+let latest: { at: number; procs: Proc[]; groups: Group[]; usedMb: number; cpu?: { from: number; busy: number; share: Map<Proc, number> } } | undefined
+let meter: ReturnType<typeof loadMeter> | undefined
+let busy = false
 let timer: ReturnType<typeof setInterval> | undefined
 
 async function sample() {
@@ -91,79 +124,88 @@ async function sample() {
   busy = true
   try {
     const procs = await listProcesses()
-    const at = Date.now()
-    const out: Seen[] = []
-    const hot = new Set<number>()
-    for (const p of procs) {
-      const root = ours(p) ? undefined : [...roots].find(r => inProject(r, p.cmd))
-      if (!root) continue
-      const cpu = cpuShare(prev.get(p.pid), p, at - prevAt)
-      if (cpu >= HEAVY_CPU) hot.add(p.pid)
-      const now = p.mb >= HEAVY_MB || cpu >= HEAVY_CPU && warm.has(p.pid)
-      if (now || followed(p.pid, p.start))
-        out.push({ root, pid: p.pid, start: p.start, at, mb: Math.round(p.mb), cpu: Math.round(cpu * 1000) / 1000, cmd: p.cmd.slice(0, 200), ...now ? { heavy: true } : {} })
+    if (!procs.length) return
+    const at = Date.now(), busy = meter?.().cpu
+    const prev = latest && new Map(latest.procs.map(p => [p.pid, p]))
+    let cpu: NonNullable<typeof latest>['cpu']
+    if (latest && prev && busy !== undefined) {
+      const wall = (at - latest.at) * cpus().length, from = latest.at, share = new Map<Proc, number>()
+      for (const p of procs) {
+        if (p.name === 'System Idle Process') continue
+        // CPU in the span: since the last listing, or all of it for a process started within the span.
+        const q = prev.get(p.pid), ms = q && Math.abs(q.start - p.start) < SAME_START_MS ? p.cpuMs - q.cpuMs : p.start >= from - SAME_START_MS ? p.cpuMs : 0
+        if (ms > 0 && wall > 0) share.set(p, ms / wall)
+      }
+      cpu = { from, busy, share }
     }
-    warm = hot
-    if (procs.length) { prev = new Map(procs.map(p => [p.pid, p])); prevAt = at; lastAt = at }
-    seen.push(...out)
-    while (seen.length && seen[0]!.at < at - WINDOW_MS) seen.shift()
-    history.append(out)
+    latest = { at, procs, groups: groupProcesses(procs, [...roots]), usedMb: (totalmem() - freemem()) / 2 ** 20, cpu }
   } finally { busy = false }
 }
 
-/** Sample the project's processes every 30 s while this mirror runs. */
+/** Sample the project's processes every EVERY_MS while this mirror runs. */
 export function watchProjectProcesses(root: string) {
   roots.add(root)
   if (timer) return
-  seen = history.load(Date.now())
+  meter = loadMeter()
   void sample()
   timer = setInterval(() => void sample(), EVERY_MS)
   timer.unref()
 }
 
-/** The project's heavy processes, one run each: from the process's start to its last sighting, open
- *  while the latest sample still saw it, with its usage at each sighting. */
-export function processFacts(root: string): ProcessRun[] {
-  const r = norm(root), runs: ProcessRun[] = []
-  for (const s of seen) {
-    if (norm(s.root) !== r) continue
-    let x = runs.find(x => x.pid === s.pid && Math.abs(x.start - s.start) < SAME_START_MS)
-    if (!x) runs.push(x = { pid: s.pid, label: processLabel(s.cmd), cmd: s.cmd, start: s.start, to: s.at, peakMb: 0, peakCpu: 0, lastMb: 0, lastCpu: 0, open: false, points: [] })
-    if (s.at >= x.to) Object.assign(x, { lastMb: s.mb, lastCpu: s.cpu })
-    Object.assign(x, { to: Math.max(x.to, s.at), peakMb: Math.max(x.peakMb, s.mb), peakCpu: Math.max(x.peakCpu, s.cpu) })
-    x.points.push({ at: s.at, mb: s.mb, cpu: s.cpu })
-  }
-  // Only a process seen heavy is drawn: one never past the bar isn't.
-  const drawn = runs.filter(x => followed(x.pid, x.start))
-  for (const x of drawn) {
-    x.open = x.to >= lastAt
-    const k = Math.ceil(x.points.length / MAX_POINTS)
-    if (k > 1) x.points = Array.from({ length: Math.ceil(x.points.length / k) }, (_, i) => x.points.slice(i * k, i * k + k))
-      .map(b => ({ at: b[0]!.at, mb: Math.max(...b.map(p => p.mb)), cpu: Math.max(...b.map(p => p.cpu)) }))
-  }
-  return drawn.sort((a, b) => a.start - b.start)
+/** The project's groups holding past HELD_MB at the latest sample, heaviest first; none while no sample is current. */
+export function heldProcesses(root: string): HeldGroup[] {
+  if (!latest || !current(latest.at, Date.now())) return []
+  return latest.groups.filter(g => norm(g.root) === norm(root) && g.mb >= HELD_MB).sort((x, y) => y.mb - x.mb)
+    .map(g => ({ label: g.label, n: g.n, mb: Math.round(g.mb) }))
 }
 
-/** The project's heavy processes running now, read live (two listings a second apart, for CPU), heaviest first. */
-export async function heavyProcesses(root: string): Promise<(Proc & { cpu: number })[]> {
-  const a = await listProcesses(), t0 = Date.now()
-  await new Promise(r => setTimeout(r, 1000))
-  const b = await listProcesses(), wall = Date.now() - t0
-  const before = new Map(a.map(p => [p.pid, p]))
-  return b.filter(p => !ours(p) && inProject(root, p.cmd)).map(p => ({ ...p, cpu: cpuShare(before.get(p.pid), p, wall) }))
-    .filter(isHeavy).sort((x, y) => y.mb - x.mb)
+/** What held the machine's memory at the latest sample: the biggest holders, the project's processes by what
+ *  they run and every other program by name, with the memory in use then, so the rest can be named. */
+export function memoryFacts(root: string, most = 6): MemoryFacts | undefined {
+  if (!latest || !current(latest.at, Date.now())) return undefined
+  const mine = projectProcesses(latest.procs, [root]), project = root.replace(/[\\/]+$/, '').split(/[\\/]/).pop()!
+  const by = new Map<string, MemoryFacts['holders'][number]>()
+  for (const p of latest.procs) {
+    const label = mine.has(p) ? `${project}: ${processLabel(p.cmd)}` : p.name
+    const h = by.get(label) ?? { label, n: 0, mb: 0, project: mine.has(p) }
+    by.set(label, { ...h, n: h.n + 1, mb: h.mb + p.mb })
+  }
+  const holders = [...by.values()].sort((x, y) => y.mb - x.mb).slice(0, most).map(h => ({ ...h, mb: Math.round(h.mb) }))
+  return { at: latest.at, usedMb: Math.round(latest.usedMb), holders }
 }
 
-/** Heavy processes as one clause: how many, their memory together, and the heaviest named. */
-export function heavyText(heavy: (Proc & { cpu: number })[], most = 4): string {
-  const named = heavy.slice(0, most).map(p => `${processLabel(p.cmd)} ${sizeText(p.mb)}`)
-  return `${plural(heavy.length, 'process', 'processes')}, ${sizeText(heavy.reduce((n, p) => n + p.mb, 0))}: `
-    + [...named, ...heavy.length > most ? [`${heavy.length - most} more`] : []].join(', ')
+/** What used the machine's CPU over the latest sample's span: the busiest, the project's processes by what they
+ *  run and every other program by name, the rest seen, and what no listing saw (a process started and gone
+ *  within the span), so the rows add up to the meter's figure for the same span. */
+export function cpuFacts(root: string, most = 6): CpuFacts | undefined {
+  const c = latest?.cpu
+  if (!latest || !c || !current(latest.at, Date.now())) return undefined
+  const mine = projectProcesses(latest.procs, [root]), project = root.replace(/[\\/]+$/, '').split(/[\\/]/).pop()!
+  const by = new Map<string, CpuFacts['holders'][number]>()
+  for (const [p, s] of c.share) {
+    const label = mine.has(p) ? `${project}: ${processLabel(p.cmd)}` : p.name
+    const h = by.get(label) ?? { label, n: 0, share: 0, project: mine.has(p) }
+    by.set(label, { ...h, n: h.n + 1, share: h.share + s })
+  }
+  const all = [...by.values()].sort((x, y) => y.share - x.share), seen = all.reduce((n, h) => n + h.share, 0)
+  const holders = all.slice(0, most), shown = holders.reduce((n, h) => n + h.share, 0)
+  return { from: c.from, at: latest.at, busy: c.busy, holders, rest: seen - shown, brief: Math.max(0, c.busy - seen) }
+}
+
+/** The project's heavy groups running now, read live, heaviest first. */
+export async function heavyProcesses(root: string): Promise<Group[]> {
+  return groupProcesses(await listProcesses(), [root]).filter(isHeavy).sort((x, y) => y.mb - x.mb)
+}
+
+/** Heavy groups as one clause: how many processes, their memory together, and the heaviest named. */
+export function heavyText(heavy: Group[], most = 4): string {
+  return `${plural(heavy.reduce((n, g) => n + g.n, 0), 'process', 'processes')}, ${sizeText(heavy.reduce((n, g) => n + g.mb, 0))}: `
+    + [...heavy.slice(0, most).map(g => `${g.label}${g.n > 1 ? ` ×${g.n}` : ''} ${sizeText(g.mb)}`), ...heavy.length > most ? [`${heavy.length - most} more`] : []].join(', ')
 }
 
 /** The project's heavy processes running now, as `typebulb status` states them: '' when none. */
 export async function processLine(root: string): Promise<string> {
   const heavy = await heavyProcesses(root)
   if (!heavy.length) return ''
-  return `Processes: heavy running in ${root} (${Math.round(heavy.reduce((n, p) => n + p.cpu, 0) * 100)}% CPU), oldest since ${clock(Math.min(...heavy.map(p => p.start)))}: ${heavyText(heavy)}.`
+  return `Processes: heavy running in ${root}, oldest since ${clock(Math.min(...heavy.map(g => g.start)))}: ${heavyText(heavy)}.`
 }

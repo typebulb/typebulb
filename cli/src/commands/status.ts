@@ -42,7 +42,7 @@ export async function runStatus(query: string | undefined, mode: string | undefi
       const s = own ? sessionChildren(adapter, cwd, own) : sessionsWithChildren(adapter, cwd).next().value
       // Its tags too: an answer the owner gave on the board is the parent's to act on (TB-Agent-Board.md).
       // And its plan's head, with whatever babysit would wake on (TB-Agent-Schedule.md).
-      const facts = s && sessionSchedule(adapter, cwd, s.file, s.children, s.live, Date.now())
+      const facts = s && sessionSchedule(adapter, cwd, s, Date.now())
       const plan = facts && latestProjection(facts, Date.now())
       const tagged = s ? asksLines(sessionThreads(adapter, cwd, s.sessionId, s.file, s.children).threads, Date.now()) : []
       const machine = [machineLine(Date.now()), await processLine(cwd)].filter(Boolean)

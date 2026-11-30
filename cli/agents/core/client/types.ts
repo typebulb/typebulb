@@ -120,9 +120,8 @@ export interface IRoot {
   // ask's answer row: the message list puts one under the reply that asked.
   threads: TagThread[]
   askRow(t: TagThread): VElement
-  leaveBoard(): void
-  // The schedule (TB-Agent-Schedule.md) takes the transcript's slot as the board does; one at a time.
-  leaveSchedule(): void
+  // The board and the schedule take the transcript's slot one at a time; a view or a child opening leaves the others.
+  leaveViews(except?: unknown): void
   // Re-fetch the session list and re-render; the session pill/tab title read from that fetched data,
   // so a metadata change (e.g. a /name recipe) needs this to show without reopening the picker.
   refreshSessions(): void

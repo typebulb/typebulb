@@ -7,13 +7,14 @@ import { git, repoRoot } from './git.js'
 import { searchHits, type SearchTurn } from './search.js'
 import { savePaste, readPaste, type PasteRequest } from './paste.js'
 import { summarizeProse } from './summarize.js'
-import { entryEvents, sessionLive as sessionLiveOf, childState, transcriptIndex, type TranscriptIndex } from './transcript.js'
+import { entryEvents, sessionLive as sessionLiveOf, transcriptIndex, type TranscriptIndex } from './transcript.js'
 import { lastEntryAt } from './sessions.js'
-import { sessionStatus } from './childReport.js'
+import { sessionStatus, childrenWithState } from './childReport.js'
 import { sessionThreads, saveAnswer } from './board.js'
 import { sessionSchedule } from './schedule.js'
+import type { ScheduleFacts } from '../plan.js'
 import { machineFacts, startMachineSampler } from './machine.js'
-import { processFacts, watchProjectProcesses } from './processes.js'
+import { cpuFacts, heldProcesses, memoryFacts, watchProjectProcesses } from './processes.js'
 import { answerLine, type Answer, type AnswerChoice } from '../tags.js'
 import type { AgentAdapter, AgentDriver } from './adapter.js'
 import { orderByDescending } from '../order.js'
@@ -826,12 +827,13 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
     return summarizeProse(String(text ?? ''), String(userPrompt ?? ''))
   }
 
+  // The attached session's children, each with its state, as status and babysit read them.
+  const attached = (kids = adapter.listChildren?.(state.cwd, state.sessionId) ?? []) => childrenWithState(adapter, state.cwd, state.sessionId, sessionFile, kids)
+
   // A child's Status view: its report, counted from the session's transcripts with no model call
   // (TB-Agent-Children.md), so the open view simply asks again as the child writes.
   async function childStatus(id: string) {
-    const kids = adapter.listChildren?.(state.cwd, state.sessionId) ?? []
-    const live = sessionLive()
-    const { reports: [report] } = await sessionStatus(adapter, state.cwd, { sessionId: state.sessionId, live, children: kids.map(c => ({ ...c, state: childState(c, live) })) }, id)
+    const { reports: [report] } = await sessionStatus(adapter, state.cwd, attached(), id)
     return report ? { ok: true, report } : { ok: false, error: 'child not found' }
   }
 
@@ -845,11 +847,10 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
     const kids = adapter.listChildren?.(state.cwd, state.sessionId) ?? []
     const { threads, briefs } = sessionThreads(adapter, state.cwd, state.sessionId, sessionFile, kids)
     if (!full) return { threads, agents: [], others: [] }
-    const live = sessionLive()
-    const rows = kids.map(c => ({ ...c, state: childState(c, live) }))
-    const moving = new Set(rows.filter(c => c.state === 'running' || c.failing && c.state !== 'stopped').map(c => c.id))
-    const { reports } = moving.size ? await sessionStatus(adapter, state.cwd, { sessionId: state.sessionId, live, children: rows }, moving) : { reports: [] }
-    const others = rows.filter(c => !moving.has(c.id)).map(c => ({ id: c.id, name: childName(c), state: c.state, at: c.mtime, brief: briefs.get(c.id) ?? '' }))
+    const s = attached(kids)
+    const moving = new Set(s.children.filter(c => c.state === 'running' || c.failing && c.state !== 'stopped').map(c => c.id))
+    const { reports } = moving.size ? await sessionStatus(adapter, state.cwd, s, moving) : { reports: [] }
+    const others = s.children.filter(c => !moving.has(c.id)).map(c => ({ id: c.id, name: childName(c), state: c.state, at: c.mtime, brief: briefs.get(c.id) ?? '' }))
     return { threads, agents: reports, others }
   }
 
@@ -873,16 +874,12 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
     return { ok: true, answer: a }
   }
 
-  // ── session picker ──
-
   // ── the schedule (TB-Agent-Schedule.md) ──
 
   // The attached session's plans, agents, context and checks lane; the client projects them at its own now.
-  async function schedule() {
-    if (!state.sessionId || !sessionFile) return { plans: [], agents: [], context: { points: [], pieces: 0 }, lanes: [] }
-    const kids = adapter.listChildren?.(state.cwd, state.sessionId) ?? []
-    const live = sessionLive()
-    return { ...sessionSchedule(adapter, state.cwd, sessionFile, kids.map(c => ({ ...c, state: childState(c, live) })), live, Date.now()), machine: machineFacts(), processes: processFacts(state.cwd) }
+  async function schedule(): Promise<ScheduleFacts> {
+    if (!state.sessionId || !sessionFile) return { plans: [], agents: [], context: { points: [], tasks: 0 }, lanes: [], activity: [] }
+    return { ...sessionSchedule(adapter, state.cwd, attached(), Date.now()), machine: machineFacts(), held: heldProcesses(state.cwd), memory: memoryFacts(state.cwd), cpu: cpuFacts(state.cwd) }
   }
 
   // ── session picker ──
@@ -1009,8 +1006,7 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
   // screen — which is what lets the pill move between children without returning first.
   async function listChildren(): Promise<ChildRow[]> {
     if (!adapter.listChildren || !state.sessionId) return []
-    const live = sessionLive()
-    return adapter.listChildren(state.cwd, state.sessionId).map(c => ({ ...c, state: childState(c, live) }))
+    return attached().children
   }
 
   // Swap the tail onto a child, keeping the session's identity: its id, its lock, its pid-store

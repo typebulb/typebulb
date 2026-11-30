@@ -3,7 +3,7 @@
 // the session's other agents), and the text adds the clock. Pure and harness-neutral, so the mirror's
 // view and `typebulb status` print one report from one code path.
 import { childName, childShownState, type Event, type ChildRow } from './events.js'
-import { asStr, displayPath, formatDuration as mins, toolSummary, toolDisplayName, stripAnsi } from './format.js'
+import { asStr, clock, displayPath, formatDuration as mins, toolSummary, toolDisplayName, stripAnsi } from './format.js'
 import { masked, preamble, isRead, endsInSearch, exitHidden, commandLabel, gitMoves, statementReads } from './shell.js'
 import { briefOf, answerLine, type Brief, type TagThread } from './tags.js'
 
@@ -35,7 +35,6 @@ const stripBoiler = (s: string) => preamble(s).rest
 const commandOf = (c: Call) => asStr(c.input?.command) ?? asStr(c.input?.cmd)
 // A Code Mode script, whose shell calls run inside it.
 const scriptOf = (c: Call) => asStr(c.input?.code)
-export const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 const label = (c: Call) => {
   const cmd = commandOf(c)
   if (cmd) return clip(commandLabel(stripBoiler(cmd).trim()), 100)

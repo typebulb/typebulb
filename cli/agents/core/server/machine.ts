@@ -1,5 +1,6 @@
 import { cpus, freemem, totalmem } from 'os'
-import type { MachineFacts } from '../plan.js'
+import { current, type MachineFacts } from '../plan.js'
+import { percent as pct } from '../format.js'
 import { windowFile } from './history.js'
 
 // The machine's load (TB-Agent-Schedule.md, TB-Agent-Babysit.md): CPU and memory in use, the whole
@@ -21,10 +22,9 @@ export type LoadKind = 'cpu' | 'mem'
 const KINDS: LoadKind[] = ['cpu', 'mem']
 const history = windowFile<Sample>('machine.jsonl', WINDOW_MS)
 const gb = (share: number) => Math.round(share * totalmem() / 2 ** 30)
-const pct = (v: number) => `${Math.round(v * 100)}%`
 
 /** The machine's CPU busy since the last reading and its memory in use, as shares of the whole. */
-function loadMeter(): () => Record<LoadKind, number> {
+export function loadMeter(): () => Record<LoadKind, number> {
   const times = () => cpus().reduce((n, c) => ({ idle: n.idle + c.times.idle, total: n.total + c.times.user + c.times.nice + c.times.sys + c.times.irq + c.times.idle }), { idle: 0, total: 0 })
   let last = times()
   return () => {
@@ -76,7 +76,7 @@ export function machineFacts(): MachineFacts {
 export function machineLine(now: number): string {
   const recent = merged(history.read(now)).filter(s => s.to >= now - 30 * 60_000)
   const latest = recent.at(-1)
-  if (!latest || latest.to < now - 60_000) return ''
+  if (!latest || !current(latest.to, now)) return ''
   return `Load: CPU ${pct(latest.cpu)} now, peak ${pct(Math.max(...recent.map(s => s.cpu)))} in the last 30 min; memory ${gb(latest.mem)} of ${gb(1)} GB.`
 }
 

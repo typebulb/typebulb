@@ -1873,7 +1873,7 @@ a.agent-name:hover { text-decoration: underline; }
   cursor: pointer;
   user-select: none;
 }
-/* The shared disclosure triangle (caret() in messageList.ts). flex:none so a squeezed row can't
+/* The shared disclosure triangle (caret() and caretHtml() in icons.ts). flex:none so a squeezed row can't
    crush it; the digest row has no flex gap, so its spacing rides the marker. */
 .caret-tri { width: 10px; height: 10px; transition: transform .15s ease; }
 .caret-tri.open { transform: rotate(90deg); }
@@ -1982,7 +1982,6 @@ a.agent-name:hover { text-decoration: underline; }
    emoji's side, as .children-pill's is. */
 .schedule-pill { padding: 0 .45rem 0 .25rem; }
 .schedule-pill .glyph-img { margin-right: .2rem; }
-.schedule-pill.bad { color: var(--warn); }
 .schedule-pill .pill-close { margin-left: .2rem; }
 .cs-tile.sc-eta { color: var(--fg); font-weight: 600; }
 .cs-tile.sc-ok { color: var(--diff-add); }
@@ -2000,17 +1999,14 @@ a.agent-name:hover { text-decoration: underline; }
 .gantt-tok.proj { color: var(--muted); }
 .gantt-flag { top: 0; font-weight: 600; }
 .gantt-flag.now { color: var(--accent); }
-.gantt-flag.target { color: var(--err); }
 .gantt-flag.eta { color: var(--diff-add); }
 .gantt-body { position: relative; }
 .gantt-marks { position: absolute; top: 0; bottom: 0; left: var(--gl); right: 0; pointer-events: none; }
 .gantt-grid, .gantt-mark { position: absolute; top: 0; bottom: 0; width: 0; }
 .gantt-grid { border-left: 1px solid var(--border); }
 .gantt-mark.now { border-left: 2px dashed var(--accent); }
-.gantt-mark.target { border-left: 2px solid var(--err); }
 .gantt-mark.eta { border-left: 2px solid var(--diff-add); }
-/* The slack before the Target, and the width lane: agents running as steps, an empty stretch shaded. */
-.gantt-slack { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--diff-add) 10%, transparent); }
+/* The width lane: agents running as steps, an empty stretch shaded. */
 .gantt-width-track { height: 2.6rem; }
 /* One inset area the steps share, so every height, an idle stretch's full one included, rises from one floor. */
 .gantt-width-area { position: absolute; inset: .2rem 0; }
@@ -2021,7 +2017,7 @@ a.agent-name:hover { text-decoration: underline; }
 .gantt-load { position: absolute; top: 0; bottom: 0; background: linear-gradient(to top,
   color-mix(in srgb, var(--accent) 45%, transparent) 0 70%, color-mix(in srgb, var(--warn) 75%, transparent) 70% 90%,
   color-mix(in srgb, var(--err) 80%, transparent) 90%); }
-.gantt-legend .gantt-swatch.gantt-width, .gantt-legend .gantt-swatch.gantt-slack { height: .9rem; }
+.gantt-legend .gantt-swatch.gantt-width { height: .9rem; }
 .gantt-legend .gantt-swatch.gantt-load { height: .9rem; }
 /* A running agent's time box: where it runs out, the stop limit beside the bar's expectation. */
 .gantt-box { position: absolute; top: .15rem; bottom: .15rem; width: 0; border-left: 2px solid var(--warn); }
@@ -2043,20 +2039,14 @@ a.agent-name:hover { text-decoration: underline; }
 .gantt-bar.v-run { background: var(--accent); }
 .gantt-bar.v-wait { background: color-mix(in srgb, var(--muted) 35%, transparent); }
 /* A process's bar is quieter, so the two usage lines on it read: memory amber, CPU in the text colour. */
-.gantt-bar.gantt-proc { background: color-mix(in srgb, var(--accent) 22%, transparent); }
-.gantt-bar.gantt-proc.v-done { background: color-mix(in srgb, var(--diff-add) 22%, transparent); }
-.gantt-spark { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-.gantt-spark polyline { fill: none; stroke-width: 1.6; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
-.gantt-spark .mem, .gantt-legend .gantt-swatch.gantt-mem { stroke: var(--warn); border-color: var(--warn); }
-.gantt-spark .cpu, .gantt-legend .gantt-swatch.gantt-cpu { stroke: var(--fg); border-color: var(--fg); }
-.gantt-legend .gantt-swatch.gantt-mem, .gantt-legend .gantt-swatch.gantt-cpu { height: 0; border-top: 2px solid; }
-.gantt-pt { position: absolute; top: 0; bottom: 0; }
 .gantt-fold .gantt-label { color: var(--muted); cursor: pointer; }
+.gantt-row[data-expand] .gantt-label { cursor: pointer; }
+.gantt-label .caret-tri { display: inline-block; vertical-align: -1px; margin: 0 .4rem; }
+.gantt-fold .gantt-label .caret-tri { margin-left: 0; }
 .gantt-sec-note { font-weight: 400; color: var(--muted); }
 .gantt-num { display: inline-block; width: 10ch; margin-right: .7em; text-align: right; font-variant-numeric: tabular-nums; }
 .gantt-num.lvl-warn { color: var(--warn); }
 .gantt-num.lvl-err { color: var(--err); }
-.gantt-row:has(.gantt-proc.v-done) .gantt-num { color: var(--muted); }
 .gantt-fold:hover .gantt-label { color: var(--fg); }
 .gantt-ms { position: absolute; top: 50%; width: .8rem; height: .8rem; transform: translate(-50%, -50%) rotate(45deg); background: var(--fg); }
 .gantt-ms.v-done { background: var(--diff-add); }

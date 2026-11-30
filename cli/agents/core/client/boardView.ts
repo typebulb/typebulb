@@ -1,7 +1,7 @@
 import { Component, div, span, a, button, details, summary, type VElement } from 'domeleon'
-import { formatDuration as mins } from '../format.js'
+import { clock, formatDuration as mins } from '../format.js'
 import { renderMarkdown } from './markdown.js'
-import { clock, stateLine, late, type StatusReport } from '../childStatus.js'
+import { stateLine, late, type StatusReport } from '../childStatus.js'
 import type { Tag, TagThread } from '../tags.js'
 import { chosenView, type AskActions } from './askActions.js'
 

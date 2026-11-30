@@ -1,6 +1,5 @@
 import { Component, div, span, type HValues } from 'domeleon'
-import { formatDuration as mins, formatTokens as tokens } from '../format.js'
-import { clock } from '../childStatus.js'
+import { clock, formatDuration as mins, formatTokens as tokens, sizeText } from '../format.js'
 import { latestProjection, scheduleEvents, costBasis, type Projection, type ScheduleFacts } from '../plan.js'
 import { scheduleChart, layoutAxis } from './gantt.js'
 
@@ -13,15 +12,17 @@ const MIN = 60_000
 type Source = { onChange: () => void; openChild: (id: string) => void }
 
 const hash = (s: string) => { let h = 5381; for (let i = 0; i < s.length; i++) h = (h * 33 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36) }
-const LEGEND: [string, string][] = [['gantt-bar v-done', 'done'], ['gantt-bar v-run', 'running'], ['gantt-bar v-wait', 'waiting'],
+const LEGEND: [string, string][] = [['gantt-bar v-done', 'done'], ['gantt-bar v-run', 'running'], ['gantt-bar v-wait', 'waiting'], 
   ['gantt-ghost', 'where it was planned'], ['gantt-box', 'time box ends'], ['gantt-width', 'agents running'], ['gantt-width idle', 'none running'],
-  ['gantt-load', 'CPU, memory: yellow past 70%, red past 90%'], ['gantt-mem', 'a process\'s memory'], ['gantt-cpu', 'its CPU'], ['gantt-slack', 'slack']]
+  ['gantt-load', 'CPU, memory: yellow past 70%, red past 90%']]
 
 export class ScheduleView extends Component {
   open = false
   #data: ScheduleFacts | null = null
   // The commands and processes that finished a while ago, folded until asked for.
   #earlier = false
+  // The gauges opened into what holds them (`memory`, `cpu`).
+  #expanded = new Set<string>()
   #error = ''
   #fetching = false
   #fetchedAt = 0
@@ -62,19 +63,21 @@ export class ScheduleView extends Component {
     if (!d) return shell(div({ class: 'child-status-pending' }, this.#error || 'Loading…'))
     const p = this.projection()
     if (!p) return shell(div({ class: 'cs-header' }, div({ class: 'cs-title' }, 'Schedule')),
-      div({ class: 'child-status-note' }, 'No plan in this session yet. The orchestrator posts one as a mermaid gantt in a reply, with a Target milestone, and it lands here.'))
-    const html = scheduleChart(p, { lanes: d.lanes, points: d.context.points, machine: d.machine, processes: d.processes }, this.#earlier)
-    const wakes = [...scheduleEvents(p, true).values()].map(t => t.replace(/^Schedule: /, ''))
+      div({ class: 'child-status-note' }, 'No plan in this session yet. The orchestrator posts one as a mermaid gantt in a reply, and it lands here.'))
+    const html = scheduleChart(p, { activity: d.activity, points: d.context.points, machine: d.machine, memory: d.memory, cpu: d.cpu },
+      { earlier: this.#earlier, memory: this.#expanded.has('memory'), cpu: this.#expanded.has('cpu') })
+    const wakes = [...scheduleEvents(p).values()].map(t => t.replace(/^Schedule: /, ''))
     return shell(
       div({ class: 'cs-header' },
         div({ class: 'cs-title' }, 'Schedule'),
         div({ class: 'cs-subtitle' },
           div({ class: 'cs-tile sc-eta' }, p.eta !== undefined ? `ETA ${clock(p.eta)}` : 'No bars'),
-          this.#slackTile(p),
           this.#contextTile(p),
           div({ class: 'cs-tile' }, `Plan v${p.version}, posted ${mins(p.now - p.plan.at)} ago`))),
       this.#error ? div({ class: 'child-status-note err' }, this.#error) : null,
       p.plan.errors.length ? div({ class: 'child-status-note err' }, `Lines of the plan that could not be read: ${p.plan.errors.join('; ')}`) : null,
+      // What the project's processes hold, named only past a bar worth the owner's eye: a run's leftover holding gigabytes.
+      d.held?.length ? div({ class: 'child-status-note' }, `Holding memory: ${d.held.map(h => `${h.label}${h.n > 1 ? ` ×${h.n}` : ''} ${sizeText(h.mb)}`).join(', ')}`) : null,
       wakes.length ? div({ class: 'cs-section' },
         div({ class: 'cs-h bd-h waiting' }, 'Needs attention', span({ class: 'cs-count' }, String(wakes.length))),
         div({ class: 'cs-list' }, wakes.map((w, i) => div({ class: 'cs-item', key: `w${i}` }, w)))) : null,
@@ -87,17 +90,15 @@ export class ScheduleView extends Component {
         },
         onClick: (e: MouseEvent) => {
           if ((e.target as Element).closest('[data-fold]')) { this.#earlier = !this.#earlier; this.#src?.onChange(); return }
+          const gauge = (e.target as Element).closest('[data-expand]')?.getAttribute('data-expand')
+          if (gauge) { if (!this.#expanded.delete(gauge)) this.#expanded.add(gauge); this.#src?.onChange(); return }
           const id = (e.target as Element).closest('[data-agent]')?.getAttribute('data-agent')
           if (id) this.#src?.openChild(id)
         } }) : div({ class: 'child-status-note' }, 'The plan has no bars yet.'),
-      div({ class: 'gantt-legend' }, LEGEND.map(([cls, word]) =>
+      // Only the keys for what this chart draws.
+      div({ class: 'gantt-legend' }, LEGEND.filter(([cls]) => html.includes(`class="${cls}"`)).map(([cls, word]) =>
         span({ class: 'gantt-key' }, span({ class: `gantt-swatch ${cls}` }), word))),
     )
-  }
-
-  #slackTile(p: Projection) {
-    if (p.slack === undefined) return null
-    return div({ class: ['cs-tile', p.slack >= 0 ? 'sc-ok' : 'sc-bad'] }, p.slack >= 0 ? `${mins(p.slack)} slack` : `${mins(-p.slack)} past the Target`)
   }
 
   #contextTile(p: Projection) {
