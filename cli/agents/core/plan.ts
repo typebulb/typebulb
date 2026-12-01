@@ -17,8 +17,9 @@ export interface Bar {
 }
 /** A posted plan. `costs` and `defaultCost` are what
  *  the orchestrator expects bars to cost its context, from `%% cost 20k` (every bar) and
- *  `%% cost v 5k, cl 80k` (bars by id): an expectation, like a bar's duration, which only it can give. */
-export interface Plan { at: number; bars: Bar[]; costs: Map<string, number>; defaultCost?: number; errors: string[] }
+ *  `%% cost v 5k, cl 80k` (bars by id): an expectation, like a bar's duration, which only it can give.
+ *  `budget` and `slots` are the project's capacities the plan must fit: context, and bars at once. */
+export interface Plan { at: number; bars: Bar[]; costs: Map<string, number>; defaultCost?: number; budget?: number; slots?: number; errors: string[] }
 
 type StartSpec = { at: number } | { after: string[] } | { prev: true }
 type EndSpec = { ms: number } | { at: number } | { until: string }
@@ -94,6 +95,13 @@ export function parseGantt(text: string, postedAt: number): Plan {
     const line = full.trim()
     if (!line) continue
     if (line.startsWith('%%')) {
+      const cap = /^%%\s*(budget|slots)\s+(\S+)\s*$/i.exec(line)
+      if (cap) {
+        const kind = cap[1]!.toLowerCase() as 'budget' | 'slots', n = amount(cap[2]!)
+        if (n === undefined || kind === 'slots' && !Number.isInteger(n)) plan.errors.push(`can't read the ${kind} "${cap[2]}"`)
+        else plan[kind] = n
+        continue
+      }
       const c = /^%%\s*cost\s+(.*)$/i.exec(line)
       for (const entry of c ? c[1]!.split(',').map(s => s.trim().split(/\s+/)).filter(e => e[0]) : []) {
         const n = amount(entry.at(-1)!)
@@ -186,7 +194,8 @@ export interface ProjectedBar extends Bar {
 export interface Projection {
   plan: Plan; version: number; now: number; bars: ProjectedBar[]
   eta?: number
-  context?: { used: number; perTask?: number; tasks: number; needed?: number }
+  /** `sincePlan`: the context's growth since the plan was posted, a compaction's drop left out. */
+  context?: { used: number; perTask?: number; tasks: number; needed?: number; sincePlan: number }
   unplanned: AgentFact[]; agents: AgentFact[]
 }
 
@@ -236,6 +245,8 @@ export function projectPlan(plan: Plan, version: number, agents: AgentFact[], ct
       pStart = agent.started ?? b.start
       due = pStart + dur
       if (agent.state === 'done' || agent.state === 'stopped') { pEnd = agent.ended ?? due; state = agent.state }
+      // An agent that ended failing waits on the orchestrator's judgment, and a `done` tag is that judgment.
+      else if (b.done && agent.ended !== undefined) { pEnd = agent.ended; state = 'done' }
       else { pEnd = Math.max(due, now); state = agent.state; late = now > due }
     } else if (b.done) { state = 'done'; pEnd = Math.min(b.end, Math.max(b.start, now)) }
     else if (b.active) { state = 'running'; pEnd = Math.max(b.end, now); late = now > b.end }
@@ -260,14 +271,16 @@ export function projectPlan(plan: Plan, version: number, agents: AgentFact[], ct
       needed = cost === undefined || needed === undefined ? undefined : needed + cost
       if (needed !== undefined) b.tokensAtEnd = used + needed
     }
-    context = { used, perTask: ctx.perTask, tasks: ctx.tasks, needed }
+    let sincePlan = 0
+    for (let i = 1; i < pts.length; i++) if (pts[i]!.at > plan.at) sincePlan += Math.max(0, pts[i]!.tokens - pts[i - 1]!.tokens)
+    context = { used, perTask: ctx.perTask, tasks: ctx.tasks, needed, sincePlan }
   }
   const eta = bars.length ? Math.max(...bars.map(b => b.pEnd)) : undefined
   const barred = new Set(bars.flatMap(b => b.agent ? [norm(b.agent.name)] : []))
   return {
     plan, version, now, bars, eta,
     context,
-    unplanned: agents.filter(a => (a.state === 'running' || a.state === 'failing') && !barred.has(norm(a.name))),
+    unplanned: agents.filter(a => (a.state === 'running' || a.state === 'failing') && a.ended === undefined && !barred.has(norm(a.name))),
     agents,
   }
 }
@@ -337,17 +350,72 @@ export function latestProjection(f: ScheduleFacts, now: number): Projection | un
   return last && projectPlan(parseGantt(last.text, last.at), versions.length, f.agents, f.context, now)
 }
 
-/** What wakes the orchestrator about its plan (`typebulb babysit`): agents running that no bar names, a
- *  fact, never a judgment of the plan. The schedule shows; a bar ready, not started is
- *  for the chart and the status lines, since a ready bar's wake was mostly a bar no agent matched. Keyed to
- *  the agents, so a re-posted plan doesn't wake again. `plan stale` is a contract phrase, and it waits while
- *  the orchestrator is mid-turn, since the turn's last message is where its plan goes. */
-export function scheduleEvents(p: Projection, midTurn = false): Map<string, string> {
+export const PLAN_OLD_MS = 30 * MIN
+export const PLAN_OLD_TOKENS = 100_000
+
+/** What wakes the orchestrator about its plan (`typebulb babysit`), facts never a judgment of the plan:
+ *  `plan stale`, agents running that a plan posted after they started doesn't name, keyed to the agents so a
+ *  re-posted plan doesn't wake again (one spawned since the plan is `plan old`'s to catch); `plan old`, no new
+ *  version in PLAN_OLD_MS or PLAN_OLD_TOKENS of context, again at each further interval, while bars remain and
+ *  no ask is open; `plan check`, what the posted plan says against itself, once per version. All three are
+ *  contract phrases. None waits for a turn to end: a busy orchestrator's turns run back to back, so a wake
+ *  held for a turn's end never came (takeoff's session 166). A bar ready, not started is for the chart and
+ *  the status lines only. */
+export function scheduleEvents(p: Projection, asking = false): Map<string, string> {
   const out = new Map<string, string>()
-  const un = p.unplanned
-  if (un.length && !midTurn) out.set(`plan-unplanned:${un.map(a => a.id).sort().join(',')}`,
+  const un = p.unplanned.filter(a => (a.started ?? Infinity) < p.plan.at)
+  if (un.length) out.set(`plan-unplanned:${un.map(a => a.id).sort().join(',')}`,
     `Schedule: plan stale: ${un.length} agent${un.length === 1 ? '' : 's'} no bar names: ${un.map(a => a.name).join(', ')}.`)
+  const age = p.now - p.plan.at, grown = p.context?.sincePlan ?? 0
+  const n = Math.max(Math.floor(age / PLAN_OLD_MS), Math.floor(grown / PLAN_OLD_TOKENS))
+  if (n && !asking && p.bars.some(b => !b.milestone && !finished(b.state)))
+    out.set(`plan-old:${p.plan.at}:${n}`, `Schedule: plan old: no new gantt in ${mins(age)}, ${tokens(grown)} of context since.`)
+  for (const [k, t] of planChecks(p)) out.set(`plan-check:${p.plan.at}:${k}`, `Schedule: plan check: ${t}`)
   return out
+}
+
+/** What the posted plan gets wrong against itself, keyed so each wakes once per version: the lines it
+ *  can't read, bars tagged `active` before what they wait on has ended, the context at the ETA past
+ *  the plan's own `%% budget`, and stretches with fewer bars than its `%% slots`. */
+export function planChecks(p: Projection): [string, string][] {
+  const out: [string, string][] = []
+  if (p.plan.errors.length) out.push(['errors', `lines it can't read: ${p.plan.errors.join('; ')}.`])
+  const byKey = new Map(p.bars.map(b => [b.key, b]))
+  const early = p.bars.filter(b => b.active && !b.agent).flatMap(b => {
+    const open = b.deps.map(k => byKey.get(k)).filter(d => d && !finished(d.state)).map(d => d!.title)
+    return open.length ? [`${b.title} (after ${open.join(', ')})`] : []
+  })
+  if (early.length) out.push([`active:${early.join('|')}`, `tagged active before what they wait on has ended: ${early.join(', ')}.`])
+  const c = p.context, budget = p.plan.budget
+  if (c && budget !== undefined && c.needed !== undefined && c.used + c.needed > budget)
+    out.push(['budget', `context ~${tokens(c.used + c.needed)} at the ETA, past the plan's budget of ${tokens(budget)}.`])
+  const slots = p.plan.slots
+  const gaps = slots === undefined ? [] : slotGaps(p, slots)
+  if (gaps.length) out.push(['slots', `${gaps.map(g => `${g.least} of ${slots} slots planned from ${clock(g.from)} to ${clock(g.to)}`).join(', ')}.`])
+  return out
+}
+
+export const SLOT_GAP_MS = 10 * MIN
+/** Stretches of SLOT_GAP_MS or more, from now to the start of the plan's last bar (a close runs alone),
+ *  in which fewer agents' bars are projected to run than `slots`; `least` is the fewest at once. A bar
+ *  tagged `active` with no agent is the orchestrator's own and fills no slot; one not yet started can't be
+ *  told apart from an agent's, so it counts. */
+export function slotGaps(p: Projection, slots: number): { from: number; to: number; least: number }[] {
+  const open = p.bars.filter(b => !b.milestone && !finished(b.state))
+  if (!open.length) return []
+  const end = open.reduce((x, y) => y.pEnd > x.pEnd ? y : x).pStart
+  const agents = open.filter(b => b.agent || !b.active)
+  const cuts = [...new Set([p.now, end, ...agents.flatMap(b => [b.pStart, b.pEnd])])].filter(t => t >= p.now && t <= end).sort((x, y) => x - y)
+  const out: { from: number; to: number; least: number }[] = []
+  for (let i = 1; i < cuts.length; i++) {
+    const mid = (cuts[i - 1]! + cuts[i]!) / 2
+    const n = agents.filter(b => b.pStart <= mid && b.pEnd > mid).length
+    if (n >= slots) continue
+    const g = out.at(-1)
+    if (g && g.to === cuts[i - 1]) { g.to = cuts[i]!; g.least = Math.min(g.least, n) }
+    else out.push({ from: cuts[i - 1]!, to: cuts[i]!, least: n })
+  }
+  return out.filter(g => g.to - g.from >= SLOT_GAP_MS)
 }
 
 /** A bar's state in the wakes' words: `past its bar` is a contract phrase here too. */

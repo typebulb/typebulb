@@ -308,9 +308,9 @@ Tag a question in your reply and the mirror's board lists it, answerable with a 
 
 Post your plan as a `mermaid` `gantt` in a reply and the mirror's schedule draws it, with your agents and long-running commands laid over it.
 
-- **The latest gantt is the plan:** a bar's title is its agent's description or the words that open it (punctuation aside; a task spawned again keeps its title), so the agent's real start, state and end replace the plan's; tag your own bars `active`, then `done`.
-- **Follow each landing bar with its put-back bar**, and price what bars cost your context with `%% cost 20k` (every bar) or `%% cost v 5k, cl 80k` (by id).
-- **Babysit wakes you on one fact:** `plan stale` (a running agent no bar names); a bar `ready, not started` is a line in `typebulb status`. Re-post when the plan's shape changes, never for drift: `typebulb status` prints it, and whether the plan fits is yours to judge.
+- **The latest gantt is the plan:** a bar's title is its agent's description or the words that open it (punctuation aside; a task spawned again keeps its title), so the agent's real start, state and end replace the plan's; tag your own bars `active`, then `done`, and `done` closes a failed agent's bar.
+- **Follow each landing bar with its put-back bar**, price what bars cost your context with `%% cost 20k` (every bar) or `%% cost v 5k, cl 80k` (by id), and state your capacities: `%% budget 650k` (context to close within) and `%% slots 3` (agents at once; your own `active` bars fill none).
+- **Babysit wakes you on three facts, mid-turn or not, each answered by a re-post:** `plan stale` (a running agent your latest plan doesn't name: every plan you post names every agent running), `plan old` (no new gantt in 30 minutes or 100K of context) and `plan check` (lines it can't read, a bar `active` before what it waits on ends, the ETA's context past the budget, 10 minutes or more before the last bar with fewer agents than slots). A bar `ready, not started` is a line in `typebulb status`. Otherwise re-post when the plan's shape changes, never for drift: `typebulb status` prints it.
 - **Work on other machines:** name their SSH aliases in `.env.local` (`TB_MACHINES=bench-2`) and each one's load is drawn under this machine's and stated by `typebulb status`, which also flags one sitting idle while this machine works hard; babysit wakes you once one stops answering for a minute, and again when it answers. Restart the mirror after changing it.
 
 ## Sizing

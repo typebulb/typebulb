@@ -95,7 +95,7 @@ export async function runBabysit(mode: string | undefined, slowMs?: number, hook
     const parentBusy = midTurn || s.live && sessionBackground(adapter, s.file).some(at => since === undefined || (at ?? 0) >= since)
     const events = babysitEvents(reports, Date.now(), parentBusy, sessionSlowMs(sessionId), threads)
     const plan = latestProjection(sessionSchedule(adapter, cwd, s, Date.now()), Date.now())
-    if (plan) for (const [k, t] of scheduleEvents(plan, midTurn)) events.set(k, t)
+    if (plan) for (const [k, t] of scheduleEvents(plan, threads.some(t => t.state === 'open'))) events.set(k, t)
 
     // The project's heavy processes, read only when a wake needs them: idle isn't idle while they run.
     let heavy: Awaited<ReturnType<typeof heavyProcesses>> | undefined

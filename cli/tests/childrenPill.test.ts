@@ -9,7 +9,7 @@ import { sessionTags, sessionBackground, sessionPlanFacts } from '../agents/core
 import { ClaudeAdapter } from '../agents/claude/server/adapter.js'
 import { isRead, commandLabel } from '../agents/core/shell.js'
 import { checkFiles, repoMap } from '../agents/core/server/childReport.js'
-import { parseGantt, projectPlan, scheduleEvents, ganttFences, contextFacts, planLines, datedGantt, activityOf, type AgentFact } from '../agents/core/plan.js'
+import { parseGantt, projectPlan, scheduleEvents, planChecks, ganttFences, contextFacts, planLines, datedGantt, activityOf, type AgentFact } from '../agents/core/plan.js'
 import { scheduleChart } from '../agents/core/client/gantt.js'
 import { machineLine } from '../agents/core/server/machine.js'
 import { loadLine, remoteEvents } from '../agents/core/server/machines.js'
@@ -528,7 +528,7 @@ describe('plan', () => {
     // One finished task cost 100k; grid rekey takes that, the plan prices batch 1 at 10k and put-back at 0.
     expect(p.context).toMatchObject({ used: 420_000, perTask: 100_000, needed: 110_000 })
     // The schedule shows; only facts wake.
-    expect([...scheduleEvents(p).keys()].sort()).toEqual(['plan-unplanned:a3'])
+    expect([...scheduleEvents(p).keys()].sort()).toEqual([`plan-old:${at(16, 0)}:5`])
     // Keyed to the bar, so a re-post of the same plan wakes nothing new.
     expect([...scheduleEvents(projectPlan(plan, 2, agents, contextFacts(points, agents), at(18, 50))).keys()].sort())
       .toEqual([...scheduleEvents(p).keys()].sort())
@@ -598,11 +598,12 @@ describe('plan', () => {
     expect(text).toContain('1 done: parser fix')
     expect(text).toContain('Commands: core (orchestrator) queued 10m.')
     // A failure is a line of its own, not the tail of what runs.
-    expect(planLines(p, [{ id: 'f', label: 'unit', who: 'grid rekey', at: at(18, 30), end: at(18, 35), state: 'failed' }]).at(-2))
-      .toBe('  Failed in the last hour: unit (grid rekey) at 06:35 PM.')
-    expect(text).toContain('plan stale: 1 agent no bar names: stray work.')
-    // Mid-turn, the plan's place is the turn's last message: plan stale waits for the turn to end.
-    expect([...scheduleEvents(p, true).keys()]).not.toContain('plan-unplanned:a3')
+    expect(planLines(p, [{ id: 'f', label: 'unit', who: 'grid rekey', at: at(18, 30), end: at(18, 35), state: 'failed' }]))
+      .toContain('  Failed in the last hour: unit (grid rekey) at 06:35 PM.')
+    // An agent spawned after the plan is plan old's to catch; a plan posted while it ran that leaves it out is stale.
+    expect(text).not.toContain('plan stale')
+    const later = projectPlan(parseGantt(gantt, at(17, 0)), 2, agents, contextFacts(points, agents), at(18, 50))
+    expect(planLines(later).join('\n')).toContain('plan stale: 1 agent no bar names: stray work.')
   })
 
   it('marks a bar ready once its dependencies are done: a status line, never a wake', () => {
@@ -612,6 +613,44 @@ describe('plan', () => {
     expect(p.bars[1]).toMatchObject({ state: 'ready', pStart: at(16, 20) })
     expect([...scheduleEvents(p).keys()]).toEqual([])
     expect(planLines(p).join('\n')).toMatch(/land +ready, not started/)
+  })
+
+  it('wakes on a plan gone old, and on what a plan gets wrong against itself', () => {
+    const plan = parseGantt('gantt\n %% budget 500k\n %% cost 50k\n land :l1, 16:00, 10m\n verify :active, v1, after l1, 10m\n fix (page 5), retry :done, f1, 16:00, 5m\n bad :x, soon', at(16, 0))
+    expect(plan.budget).toBe(500_000)
+    const agents: AgentFact[] = [{ id: 'f', name: 'fix (page 5), retry', state: 'failing', started: at(16, 0), ended: at(16, 1) }]
+    const points = (tokens: number) => [{ at: at(15, 50), tokens: 400_000, plan: false }, { at: at(16, 10), tokens, plan: true }]
+    const project = (now: number, tokens: number) => projectPlan(plan, 1, agents, contextFacts(points(tokens), agents), now)
+    // An agent that ended failing, its bar tagged done: done, neither past its bar nor unplanned.
+    const p = project(at(16, 20), 420_000)
+    expect([p.bars[2]!.state, p.bars[2]!.late, p.unplanned]).toEqual(['done', false, []])
+    expect([...scheduleEvents(p).values()]).toEqual([
+      'Schedule: plan check: lines it can\'t read: "bad": can\'t read the end "soon".',
+      'Schedule: plan check: tagged active before what they wait on has ended: verify (after land).',
+      "Schedule: plan check: context ~520k at the ETA, past the plan's budget of 500k."])
+    // Old at 30 minutes or 100k of context since the post, whichever first, and again at each further interval.
+    const old = (q: typeof p) => [...scheduleEvents(q).keys()].filter(k => k.startsWith('plan-old:'))
+    expect(old(project(at(16, 30), 420_000))).toEqual([`plan-old:${at(16, 0)}:1`])
+    expect(scheduleEvents(project(at(16, 30), 420_000)).get(`plan-old:${at(16, 0)}:1`)).toBe('Schedule: plan old: no new gantt in 30m, 20k of context since.')
+    expect(old(project(at(16, 25), 530_000))).toEqual([`plan-old:${at(16, 0)}:1`])
+    expect(old(project(at(17, 1), 420_000))).toEqual([`plan-old:${at(16, 0)}:2`])
+    // Held while an ask is open, and once every bar has finished.
+    expect([...scheduleEvents(project(at(17, 1), 420_000), true).keys()].filter(k => k.startsWith('plan-old:'))).toEqual([])
+    expect(old(projectPlan(parseGantt('gantt\n a :done, a1, 16:00, 5m', at(16, 0)), 1, [], undefined, at(17, 0)))).toEqual([])
+  })
+
+  it('checks a plan against its slots, up to its last bar', () => {
+    const gantt = (slots: string, b: string) => `gantt\n %% slots ${slots}\n a :a1, 16:00, 30m\n b :b1, 16:00, ${b}\n close :c1, after a1, 10m`
+    const check = (slots: string, b: string) => planChecks(projectPlan(parseGantt(gantt(slots, b), at(16, 0)), 1, [], undefined, at(16, 0)))
+    // b ends at 16:10, so a runs alone until close: 20 minutes on one of two slots. Close itself runs alone.
+    expect(check('2', '10m')).toEqual([['slots', '1 of 2 slots planned from 04:10 PM to 04:30 PM.']])
+    expect(check('1', '10m')).toEqual([])
+    // A stretch under 10 minutes is a seam, not a gap.
+    expect(check('2', '25m')).toEqual([])
+    expect(parseGantt(gantt('2.5', '10m'), at(16, 0)).errors).toEqual(['can\'t read the slots "2.5"'])
+    // The orchestrator's own running bar (active, no agent) fills no slot: b's 30 minutes of verify leave a alone.
+    const own = parseGantt('gantt\n %% slots 2\n a :a1, 16:00, 30m\n verify :active, b1, 16:00, 30m\n close :c1, after a1, 10m', at(16, 0))
+    expect(planChecks(projectPlan(own, 1, [], undefined, at(16, 0)))).toEqual([['slots', '1 of 2 slots planned from 04:00 PM to 04:30 PM.']])
   })
 
   it('names an agent by the words that open its description, when they open no other', () => {
