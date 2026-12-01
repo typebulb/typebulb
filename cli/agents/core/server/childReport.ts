@@ -1,5 +1,5 @@
-import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
-import { join } from 'path'
+import { openSync, readSync, closeSync, fstatSync, statSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs'
+import { dirname, isAbsolute, join, relative, resolve } from 'path'
 import type { AgentAdapter } from './adapter.js'
 import { git } from './git.js'
 import { readTranscript, sessionLive, childState } from './transcript.js'
@@ -140,8 +140,10 @@ export async function sessionStatus<E>(adapter: AgentAdapter<E>, cwd: string, s:
   const got = kids.map(c => digestOf(adapter, c.file, cwd, c.id))
   const files = new Set(kids.map(c => c.file))
   for (const f of digests.keys()) if (!files.has(f)) digests.delete(f)
-  const shared = sharedFiles(kids.map((c, i) => ({ id: c.id, writes: got[i]!.touches.writes, reads: got[i]!.touches.reads })))
-  const settled = await gitSettled(cwd, Math.min(Infinity, ...[...shared.writers.values()].flat().map(w => w.at)), [...shared.writers.keys()])
+  const written = [...new Set(got.flatMap(g => g.touches.writes.map(w => w.path)))]
+  const repos = repoMap(cwd, written)
+  const shared = sharedFiles(kids.map((c, i) => ({ id: c.id, writes: got[i]!.touches.writes, reads: got[i]!.touches.reads })), repos.lands)
+  const settled = await gitSettled(cwd, Math.min(Infinity, ...[...shared.writers.values()].flat().map(w => w.at)), written, repos)
   const names = new Map(kids.map(c => [c.id, childName(c)]))
   const skip = (id: string) => only !== undefined && (typeof only === 'string' ? id !== only : !only.has(id))
   const reports = kids.flatMap((c, i) => skip(c.id) ? []
@@ -157,47 +159,83 @@ export function checkFiles(reports: StatusReport[], shared: Shared, settled: Set
   const moving = new Set(reports.filter(busy).map(r => r.id))
   const cut = new Set(reports.filter(r => r.state === 'stopped').map(r => r.id))
   const names = new Map(reports.map(r => [r.id, r.name]))
-  const out = [...shared.writers].filter(([path]) => settled.uncommitted(path)).map(([path, all]): CheckFile | undefined => {
-    const since = settled.since(path)
-    const writers = all.filter(w => w.at > since)
+  // A file is the path it lands as; each write is judged in the tree it was made in.
+  const out = [...shared.writers].filter(([, all]) => all.some(w => settled.uncommitted(w.path))).map(([path, all]): CheckFile | undefined => {
+    const writers = all.filter(w => w.at > settled.since(w.path))
     if (writers.length < 2 && !writers.some(w => moving.has(w.id) || cut.has(w.id))) return undefined
-    const blind = shared.blind.filter(b => b.path === path && b.overAt > since).flatMap(b => [b.by, b.over])
+    const blind = shared.blind.filter(b => all.some(w => w.path === b.path) && b.overAt > settled.since(b.path)).flatMap(b => [b.by, b.over])
     return { path, writers: writers.map(w => ({ id: w.id, name: names.get(w.id) ?? w.id, running: moving.has(w.id), stopped: cut.has(w.id) })), blind: [...new Set(blind)] }
   })
   return out.filter((f): f is CheckFile => !!f).sort((a, b) => a.path.localeCompare(b.path))
 }
 
-// What git says of the session's files, in three calls: which are still changed (`status`), which it
-// ignores (`check-ignore`, which `status` leaves out, so scratch output read as committed), and when
-// each was last committed since the first write (`log`). Paths are relative to the repo root, which
-// can sit above `cwd`, and compared without case on Windows. Outside a repo, nothing is settled.
-async function gitSettled(cwd: string, firstWrite: number, paths: string[]): Promise<Settled> {
-  const fold = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p
-  try {
-    const prefix = (await git(['rev-parse', '--show-prefix'], cwd)).trim()
-    const ours = (p: string) => p.startsWith(prefix) ? fold(p.slice(prefix.length)) : undefined
-    const status = await git(['status', '--porcelain', '-z', '--untracked-files=all'], cwd)
-    const dirty = new Set<string>()
-    const parts = status.split('\0')
-    for (let i = 0; i < parts.length; i++) {
-      const e = parts[i]!
-      if (e.length < 4) continue
-      if (e[0] === 'R' || e[0] === 'C') i++          // rename/copy: the next token is the original path
-      const p = ours(e.slice(3))
-      if (p) dirty.add(p)
-    }
-    const commits = new Map<string, number>()
-    if (Number.isFinite(firstWrite)) {
-      // Newest first, so a path's first sighting is its last commit.
-      let at = 0
-      for (const line of (await git(['log', `--since=${new Date(firstWrite).toISOString()}`, '--format=@%ct', '--name-only', '--', '.'], cwd)).split('\n')) {
-        if (line.startsWith('@')) { at = Number(line.slice(1)) * 1000; continue }
-        const p = line.trim() && ours(line.trim())
-        if (p && !commits.has(p)) commits.set(p, at)
+// Where each written file lives: its repository's root (a linked worktree has its own), and the path it
+// lands as, the same file in the main tree, so builders editing one file in different worktrees are seen to
+// share it (TB-Agent-Children.md). Read from the `.git` entries alone: a worktree's `.git` file names its
+// gitdir under the main repository's `.git/worktrees/`. Paths come and go as the digests give them:
+// relative to `cwd` where inside it, forward slashes.
+export function repoMap(cwd: string, paths: string[]) {
+  const roots = new Map<string, { root: string; main: string } | null>()
+  const repoOf = (dir: string): { root: string; main: string } | null => {
+    if (roots.has(dir)) return roots.get(dir)!
+    let found: { root: string; main: string } | null = null
+    const dot = join(dir, '.git')
+    try {
+      if (statSync(dot).isDirectory()) found = { root: dir, main: dir }
+      else {
+        const gitdir = /^gitdir:\s*(.+)$/m.exec(readFileSync(dot, 'utf8'))?.[1]?.trim()
+        const common = gitdir && /^(.*)[\\/]worktrees[\\/][^\\/]+$/.exec(resolve(dir, gitdir))?.[1]
+        found = { root: dir, main: common ? dirname(common) : dir }
       }
-    }
-    // check-ignore names the ignored paths as given (relative to cwd), and exits 1 when there are none.
-    const ignored = new Set(paths.length ? (await git(['check-ignore', '--', ...paths], cwd).catch(() => '')).split('\n').map(l => fold(l.trim())).filter(Boolean) : [])
-    return { uncommitted: p => dirty.has(fold(p)), ignored: p => ignored.has(fold(p)), since: p => commits.get(fold(p)) ?? 0 }
-  } catch { return NO_GIT }
+    } catch { const up = dirname(dir); found = up === dir ? null : repoOf(up) }
+    roots.set(dir, found)
+    return found
+  }
+  const shown = (abs: string) => { const r = relative(cwd, abs); return (r && !r.startsWith('..') && !isAbsolute(r) ? r : abs).replace(/\\/g, '/') }
+  const at = new Map(paths.map(p => {
+    const abs = resolve(cwd, p), repo = repoOf(dirname(abs))
+    return [p, repo ? { root: repo.root, rel: relative(repo.root, abs).replace(/\\/g, '/'), lands: shown(join(repo.main, relative(repo.root, abs))) } : undefined] as const
+  }))
+  return { at: (p: string) => at.get(p), lands: (p: string) => at.get(p)?.lands ?? p }
+}
+
+// What git says of the session's files, asked of the repository each one lives in (a builder's worktree,
+// not the parent's tree, which may ignore the whole worktree), three calls a repository limited to its
+// files: which are still changed (`status`), which it ignores (`check-ignore`, which `status` leaves out,
+// so scratch output read as committed), and when each was last committed since the first write (`log`).
+// Compared without case on Windows. A file in no repository is never settled.
+async function gitSettled(cwd: string, firstWrite: number, paths: string[], repos: ReturnType<typeof repoMap>): Promise<Settled> {
+  const fold = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p
+  const byRoot = new Map<string, string[]>()
+  for (const p of paths) { const r = repos.at(p); if (r) byRoot.set(r.root, [...byRoot.get(r.root) ?? [], r.rel]) }
+  const each = new Map<string, Settled>()
+  await Promise.all([...byRoot].map(async ([root, rels]) => {
+    try {
+      // A pathspec past what a command line holds falls back to the whole tree.
+      const spec = rels.join(' ').length < 20_000 ? ['--', ...rels] : ['--', '.']
+      const dirty = new Set<string>()
+      const parts = (await git(['status', '--porcelain', '-z', '--untracked-files=all', ...spec], root)).split('\0')
+      for (let i = 0; i < parts.length; i++) {
+        const e = parts[i]!
+        if (e.length < 4) continue
+        if (e[0] === 'R' || e[0] === 'C') i++          // rename/copy: the next token is the original path
+        dirty.add(fold(e.slice(3)))
+      }
+      const commits = new Map<string, number>()
+      if (Number.isFinite(firstWrite)) {
+        // Newest first, so a path's first sighting is its last commit.
+        let at = 0
+        for (const line of (await git(['log', `--since=${new Date(firstWrite).toISOString()}`, '--format=@%ct', '--name-only', ...spec], root)).split('\n')) {
+          if (line.startsWith('@')) { at = Number(line.slice(1)) * 1000; continue }
+          if (line.trim() && !commits.has(fold(line.trim()))) commits.set(fold(line.trim()), at)
+        }
+      }
+      // check-ignore names the ignored paths as given, and exits 1 when there are none.
+      const ignored = new Set((await git(['check-ignore', '--', ...rels], root).catch(() => '')).split('\n').map(l => fold(l.trim())).filter(Boolean))
+      each.set(root, { uncommitted: p => dirty.has(fold(p)), ignored: p => ignored.has(fold(p)), since: p => commits.get(fold(p)) ?? 0 })
+    } catch { each.set(root, NO_GIT) }
+  }))
+  const of = (p: string) => { const r = repos.at(p); return r && each.has(r.root) ? { s: each.get(r.root)!, rel: r.rel } : { s: NO_GIT, rel: p } }
+  return { uncommitted: p => { const x = of(p); return x.s.uncommitted(x.rel) }, ignored: p => { const x = of(p); return x.s.ignored(x.rel) }, since: p => { const x = of(p); return x.s.since(x.rel) },
+    gone: p => !existsSync(resolve(cwd, p)) }
 }

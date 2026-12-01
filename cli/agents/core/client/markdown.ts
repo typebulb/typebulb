@@ -122,6 +122,20 @@ function applyLinkTargetRule(m: MarkdownIt) {
   }
 }
 applyLinkTargetRule(md)
+applyCodePathRule(md)
+
+// A backticked absolute path is a file its writer means: a link that opens it in the editor (the citation
+// route in onMarkdownClick), in a reply or a prompt alike. Briefs name their files this way, in a child's
+// transcript too, where a prompt renders as a reply; a code span is otherwise inert.
+const ABS_PATH = /^(?:[A-Za-z]:[\\/]|\/)[^\s<>"`]*[\\/][^\s<>"`]*$/
+function applyCodePathRule(m: MarkdownIt) {
+  const dflt: MdRenderRule = m.renderer.rules.code_inline
+    ?? ((tokens, idx, opts, _env, self) => self.renderToken(tokens, idx, opts))
+  m.renderer.rules.code_inline = (tokens, idx, opts, env, self) => {
+    const html = dflt(tokens, idx, opts, env, self), p = tokens[idx].content
+    return ABS_PATH.test(p) ? `<a href="${m.utils.escapeHtml(p.replace(/\\/g, '/'))}">${html}</a>` : html
+  }
+}
 
 // A markdown table chops onto its own row like an svg/bulb embed, and can spread to the lane when it
 // overflows the column (see fitTableEmbeds). A table isn't a fence, so it can't ride the fence rule —
@@ -527,6 +541,7 @@ const mdUser = new MarkdownIt('zero', { linkify: true, breaks: true })
 mdUser.enable(['fence', 'backticks', 'newline', 'link', 'linkify'])
 applyMathRules(mdUser)
 applyLinkTargetRule(mdUser)
+applyCodePathRule(mdUser)
 // Every user-turn fence renders as a plain copyable source block, never a live bulb — svg/mermaid/
 // bulb are assistant media, and a pasted snippet should read literally.
 const defaultUserFence: MdRenderRule = mdUser.renderer.rules.fence

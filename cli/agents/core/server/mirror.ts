@@ -14,6 +14,7 @@ import { sessionThreads, saveAnswer } from './board.js'
 import { sessionSchedule } from './schedule.js'
 import type { ScheduleFacts } from '../plan.js'
 import { machineFacts, startMachineSampler } from './machine.js'
+import { machineNames, remoteFacts, startRemoteMachines } from './machines.js'
 import { cpuFacts, heldProcesses, memoryFacts, watchProjectProcesses } from './processes.js'
 import { answerLine, type Answer, type AnswerChoice } from '../tags.js'
 import type { AgentAdapter, AgentDriver } from './adapter.js'
@@ -92,6 +93,7 @@ interface State<E> {
  */
 export function createMirror<E>(adapter: AgentAdapter<E>) {
   startMachineSampler()
+  startRemoteMachines(machineNames())
   watchProjectProcesses(projectCwd)
   const state: State<E> = {
     cwd: projectCwd,
@@ -879,7 +881,9 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
   // The attached session's plans, agents, context and checks lane; the client projects them at its own now.
   async function schedule(): Promise<ScheduleFacts> {
     if (!state.sessionId || !sessionFile) return { plans: [], agents: [], context: { points: [], tasks: 0 }, lanes: [], activity: [] }
-    return { ...sessionSchedule(adapter, state.cwd, attached(), Date.now()), machine: machineFacts(), held: heldProcesses(state.cwd), memory: memoryFacts(state.cwd), cpu: cpuFacts(state.cwd) }
+    const machines = remoteFacts(Date.now())
+    return { ...sessionSchedule(adapter, state.cwd, attached(), Date.now()), machine: machineFacts(), held: heldProcesses(state.cwd), memory: memoryFacts(state.cwd), cpu: cpuFacts(state.cwd),
+      ...machines.length ? { machines } : {} }
   }
 
   // ── session picker ──

@@ -38,8 +38,9 @@ const scriptOf = (c: Call) => asStr(c.input?.code)
 const label = (c: Call) => {
   const cmd = commandOf(c)
   if (cmd) return clip(commandLabel(stripBoiler(cmd).trim()), 100)
+  // A Code Mode script is named by what the agent said it does; its first line of code says little.
   const code = scriptOf(c)?.split('\n').find(l => l.trim())
-  if (code) return clip(code, 100)
+  if (code) return clip(asStr(c.input?.description) || code, 100)
   const what = clip(toolSummary(c.input), 80)
   return what ? `${toolDisplayName(c.name)}: ${what}` : toolDisplayName(c.name)
 }
@@ -49,9 +50,10 @@ const label = (c: Call) => {
 export function childDigest(events: Event[]) {
   let calls: Call[] = [], byId = new Map<string, Call>(), byTask = new Map<string, Call>()
   let wakes: number[] = [], activity: number[] = [], turnEnds: number[] = []
-  // Each text block's first line, with the calls made before it: none after the last one makes it
-  // the closing text, a finished agent's report.
-  let narration: { text: string; calls: number }[] = []
+  // What it said, did and was told, in order, each with the calls made before it: a closing text with
+  // none after it is a finished agent's report. `did` is a call in the agent's own words (a Code Mode
+  // script's description, CC's Bash one), where in Code Mode most of its account now lives.
+  let told: TimelineEntry[] = []
   let brief: Brief | undefined
   // The time box in force and where it started (TB-Agent-Board.md): a box runs from the message
   // that sets it, and a wake after the agent finished starts a new run, boxed only if it says so.
@@ -59,7 +61,7 @@ export function childDigest(events: Event[]) {
   let origin: number | undefined, ended = false, lastAt = 0
   for (const e of events) {
     if (e.type === 'cleared') {
-      calls = []; byId = new Map(); byTask = new Map(); wakes = []; activity = []; turnEnds = []; narration = []; brief = undefined; run = {}; origin = undefined; ended = false
+      calls = []; byId = new Map(); byTask = new Map(); wakes = []; activity = []; turnEnds = []; told = []; brief = undefined; run = {}; origin = undefined; ended = false
       continue
     }
     const at = 'at' in e ? e.at : undefined
@@ -67,6 +69,8 @@ export function childDigest(events: Event[]) {
     if (e.type === 'user') {
       if (origin === undefined && !e.agent) { origin = at; brief ??= briefOf(e.text); run = { start: at, boxMs: brief.boxMs } }
       else {
+        // A follow-up from its parent is part of its story; a sub-agent's hand-back is not its parent's word.
+        if (!e.agent && e.text.trim()) told.push({ at, kind: 'told', text: e.text.trim(), calls: calls.length })
         if (at !== undefined) wakes.push(at)
         const box = e.agent ? undefined : briefOf(e.text).boxMs
         if (box !== undefined || (ended && !e.agent)) run = { start: at, boxMs: box }
@@ -74,12 +78,15 @@ export function childDigest(events: Event[]) {
       ended = false
     } else if (e.type === 'assistant') {
       if (at !== undefined) activity.push(at)
-      const first = e.error ? undefined : e.text.split('\n').find(l => l.trim())
-      if (first) narration.push({ text: clip(first, 200), calls: calls.length })
+      if (!e.error && e.text.trim()) told.push({ at, kind: 'said', text: e.text.trim(), calls: calls.length })
       for (const t of e.tools) {
         const c: Call = { id: t.id, name: t.name, input: t.input, at, isError: false }
         calls.push(c)
         byId.set(t.id, c)
+        if (e.virtual) continue
+        // A call in its own words, else a command that is not a lookup by its text: a script's calls are in its entry.
+        const cmd = commandOf(c), what = asStr(t.input?.description)?.trim() || (cmd && !isRead(stripBoiler(cmd).trim()) ? label(c) : '')
+        if (what) told.push({ at, kind: 'did', text: clip(what, 120), calls: calls.length, call: t.id })
       }
     } else if (e.type === 'tool_result') {
       const c = byId.get(e.id)
@@ -101,7 +108,7 @@ export function childDigest(events: Event[]) {
     }
   }
   const runStart = run.start ?? origin
-  return { calls, turnEnds, narration, lastAt, brief, boxMs: run.boxMs, runStart,
+  return { calls, turnEnds, timeline: told, lastAt, brief, boxMs: run.boxMs, runStart,
     runMs: timeline(calls, wakes.filter(w => w > (runStart ?? -Infinity)), activity, runStart, lastAt).span,
     ...timeline(calls, wakes, activity, origin, lastAt) }
 }
@@ -349,18 +356,21 @@ export interface AgentFiles { id: string; writes: Touch[]; reads: Touch[] }
  *  (patcher, an `old_string`) after another's write is only shared: it fails rather than overwrite
  *  what moved, so the ⚠ on it was a false alarm (takeoff's first babysit fire, 2026-10-06). */
 export interface Blind { path: string; by: string; over: string; at: number; overAt: number }
-export interface Shared { writers: Map<string, { id: string; at: number }[]>; blind: Blind[] }
+/** `writers`: each agent's latest write of a file, keyed by the path it lands as (`lands`), so one file
+ *  edited in two worktrees is one file; each write keeps the path it was made at. A blind write is of one
+ *  real file only: worktrees hold different copies, and no write can overwrite another tree's. */
+export interface Shared { writers: Map<string, { id: string; at: number; path: string }[]>; blind: Blind[]; lands?: (path: string) => string }
 
-export function sharedFiles(agents: AgentFiles[]): Shared {
+export function sharedFiles(agents: AgentFiles[], lands: (path: string) => string = p => p): Shared {
   const byPath = new Map<string, { id: string; at: number; whole?: boolean }[]>()
   for (const a of agents) for (const w of a.writes) byPath.set(w.path, [...byPath.get(w.path) ?? [], { id: a.id, at: w.at, whole: w.whole }])
-  const writers = new Map<string, { id: string; at: number }[]>()
+  const writers = new Map<string, { id: string; at: number; path: string }[]>()
   const blind = new Map<string, Blind>()
   for (const [path, list] of byPath) {
     list.sort((x, y) => x.at - y.at)
-    const latest = new Map<string, number>()
-    for (const w of list) latest.set(w.id, w.at)
-    writers.set(path, [...latest].map(([id, at]) => ({ id, at })).sort((x, y) => x.at - y.at))
+    const key = lands(path), latest = new Map((writers.get(key) ?? []).map(w => [w.id, w] as const))
+    for (const w of list) if ((latest.get(w.id)?.at ?? -Infinity) < w.at) latest.set(w.id, { id: w.id, at: w.at, path })
+    writers.set(key, [...latest.values()].sort((x, y) => x.at - y.at))
     list.forEach((w, i) => {
       if (!w.whole) return
       const prev = list.slice(0, i).reverse().find(x => x.id !== w.id)
@@ -370,7 +380,16 @@ export function sharedFiles(agents: AgentFiles[]): Shared {
       if (!seen) blind.set(`${path}\n${w.id}\n${prev.id}`, { path, by: w.id, over: prev.id, at: w.at, overAt: prev.at })
     })
   }
-  return { writers, blind: [...blind.values()] }
+  return { writers, blind: [...blind.values()], lands }
+}
+
+export interface TimelineEntry { at?: number; kind: 'said' | 'did' | 'told'; text: string; calls: number; call?: string }
+
+const TIMELINE_TEXT = 15
+/** The timeline as text: its latest entries, each on one line, a call marked `·` and the parent's word `parent:`. */
+export function timelineLines(t: StatusReport['timeline'], most = TIMELINE_TEXT): string[] {
+  const line = (e: StatusReport['timeline'][number]) => { const s = clip(e.text.split('\n').find(l => l.trim()) ?? '', 200); return e.kind === 'did' ? `  · ${s}` : e.kind === 'told' ? `  parent: ${s}` : `  ${s}` }
+  return [...t.length > most ? [`  +${t.length - most} earlier`] : [], ...t.slice(-most).map(line)]
 }
 
 /** What `status <agent>` and the view show. Times are epoch ms; the text adds the clock. */
@@ -387,12 +406,12 @@ export interface StatusReport {
   // ignores it (scratch output, which no commit can lose): one agent's view names what it touched
   // (the overview is where only uncommitted files matter). `also` and `blind` count only writes since
   // the file's last commit.
-  files: (Edited & { committed: boolean; ignored: boolean; also: { name: string; at: number }[]; blind: string[] })[]
+  files: (Edited & { committed: boolean; ignored: boolean; gone: boolean; also: { name: string; at: number }[]; blind: string[] })[]
   // Every file it read, by a read tool or a shell statement, written ones too: CC reads before each
   // edit, so leaving those out left almost nothing. Newest read last.
   read: { path: string; times: number; at: number }[]
-  // The first line of each text block it wrote, newest last, without a finished agent's report.
-  narration: string[]
+  // What it said, did and was told, newest last, without a finished agent's closing text, its report.
+  timeline: { at?: number; kind: TimelineEntry['kind']; text: string; call?: string }[]
   // While it runs with nothing open, its newest finished call of any tool, so the row a call held stays
   // until the next call starts instead of blinking out between calls. Gone once it stops running.
   latest?: { id: string; label: string; run: Run }
@@ -403,7 +422,7 @@ export interface StatusReport {
 
 /** What git says of a path: whether it is still changed, and when it was last committed (0 for
  *  never). Outside a repo, everything is uncommitted. */
-export interface Settled { uncommitted: (path: string) => boolean; ignored: (path: string) => boolean; since: (path: string) => number }
+export interface Settled { uncommitted: (path: string) => boolean; ignored: (path: string) => boolean; since: (path: string) => number; gone?: (path: string) => boolean }
 export const NO_GIT: Settled = { uncommitted: () => true, ignored: () => false, since: () => 0 }
 
 /** The report for one child. `live` is whether its session's process is alive: a call left open by a
@@ -425,7 +444,7 @@ export function agentReport(c: ChildRow, d: Digest, touches: Touches, shared: Sh
   const done = c.state === 'running' && !open.length ? d.calls.filter(x => !neverRan(x)).at(-1) : undefined
   const run = done && runOf(done)
   const shown = childShownState(c), state = shown === 'done' ? 'finished' : shown
-  const report = state === 'finished' && d.narration.at(-1)?.calls === d.calls.length
+  const last = d.timeline.at(-1), report = state === 'finished' && last?.kind === 'said' && last.calls === d.calls.length
   return {
     id: c.id, name: childName(c),
     state,
@@ -436,16 +455,19 @@ export function agentReport(c: ChildRow, d: Digest, touches: Touches, shared: Sh
       const since = settled.since(e.path)
       return {
         ...e,
+        // No longer on disk, and not a deletion it made: its worktree is gone, landed or dropped, and what git
+        // says of the path now is the main tree's, not its.
+        gone: !e.deleted && !!settled.gone?.(e.path),
         committed: !settled.ignored(e.path) && !settled.uncommitted(e.path),
         ignored: settled.ignored(e.path),
-        also: (shared.writers.get(e.path) ?? []).filter(w => w.id !== c.id && w.at > since).map(w => ({ name: names.get(w.id) ?? w.id, at: w.at })),
+        also: (shared.writers.get(shared.lands?.(e.path) ?? e.path) ?? []).filter(w => w.id !== c.id && w.at > since).map(w => ({ name: names.get(w.id) ?? w.id, at: w.at })),
         blind: shared.blind.filter(b => b.path === e.path && (b.by === c.id || b.over === c.id) && b.overAt > since).map(b => b.by === c.id
           ? `⚠ written at ${clock(b.at)} over ${name(b.over)}'s ${clock(b.overAt)} write without reading it`
           : `⚠ ${name(b.by)} wrote over this agent's ${clock(b.overAt)} write at ${clock(b.at)} without reading it`),
       }
     }),
     read: [...read.values()].sort((x, y) => x.at - y.at),
-    narration: (report ? d.narration.slice(0, -1) : d.narration).map(p => p.text),
+    timeline: (report ? d.timeline.slice(0, -1) : d.timeline).map(({ at, kind, text, call }) => ({ at, kind, text, ...call ? { call } : {} })),
     latest: done && run ? { id: done.id, label: label(done), run } : undefined,
     brief: d.brief?.line ?? '', boxMs: d.boxMs, runMs: d.runMs,
   }
@@ -524,11 +546,11 @@ export function statusText(r: StatusReport, now: number): string {
   if (more) out.push(`  ${moreLine(more)}`)
   if (quietRuns(c).runs) out.push(`  ${quietRunsLine(c)}`)
   if (r.activeMs) out.push(`Time: ${timeLine(r, now)}`)
-  if (r.narration.length) out.push('Narration:', ...r.narration.map(p => `  ${p}`))
+  if (r.timeline.length) out.push('Timeline:', ...timelineLines(r.timeline))
   out.push(`Files written: ${filesLine(r)}`)
   for (const f of r.files) {
     const also = f.also.length ? `  also ${alsoLine(f)}` : ''
-    out.push(`  ${editedLine(f)}${f.ignored ? ' (ignored)' : f.committed ? ' (committed)' : ''}${also}`, ...f.blind.map(b => `    ${b}`))
+    out.push(`  ${editedLine(f)}${f.gone ? ' (gone)' : f.ignored ? ' (ignored)' : f.committed ? ' (committed)' : ''}${also}`, ...f.blind.map(b => `    ${b}`))
   }
   // Last, as the least a delegator acts on.
   const { shown, earlier } = readShown(r)
@@ -537,7 +559,7 @@ export function statusText(r: StatusReport, now: number): string {
 }
 
 export const filesLine = (r: StatusReport) => {
-  const open = r.files.filter(f => !f.committed && !f.ignored).length
+  const open = r.files.filter(f => !f.committed && !f.ignored && !f.gone).length
   return r.files.length ? `${r.files.length} (${open} uncommitted)` : 'none'
 }
 export function timeSplit(r: StatusReport, now: number): { tools: number; model: number } {
@@ -635,6 +657,12 @@ const IDLE_ALERT_MS = 5 * 60_000
  *  texts keep the overview's fixed phrases, which a parent may match. `threads` are the session's
  *  tags (TB-Agent-Board.md): an owner's answer wakes it, and an open ask means nothing is stalled,
  *  since the work waits on the owner. */
+/** A failure streak's key: its latest run, so the same failures standing wake once, and a new failure again. */
+export const streakKey = (a: StatusReport, g: CommandGroup) => `streak:${a.id}:${g.latest.id}`
+/** The streaks standing now, the agent busy or not: a fired one stays fired while its agent works on, so
+ *  it is not woken about again when the agent stops with the same failures (takeoff, 2026-12-01). */
+export const standingStreaks = (agents: StatusReport[]) => new Set(agents.flatMap(a => a.commands.groups.filter(g => g.streak >= 2).map(g => streakKey(a, g))))
+
 export function babysitEvents(agents: StatusReport[], now: number, parentBusy = false, slowMs = DEFAULT_SLOW_MS, threads: TagThread[] = []): Map<string, string> {
   const out = new Map<string, string>()
   const name = (id: string) => `"${agents.find(a => a.id === id)?.name ?? id}"`
@@ -653,7 +681,7 @@ export function babysitEvents(agents: StatusReport[], now: number, parentBusy = 
     }
     // Only once its agent has stopped: a working agent retries its own check and reports what it handles.
     if (!busy(a)) for (const g of a.commands.groups.filter(g => g.streak >= 2))
-      out.set(`streak:${a.id}:${g.cmd}`, `${name(a.id)}: failed ${g.streak} in a row: ${g.cmd}`)
+      out.set(streakKey(a, g), `${name(a.id)}: failed ${g.streak} in a row: ${g.cmd}`)
   }
   return out
 }

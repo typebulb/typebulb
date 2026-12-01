@@ -1,6 +1,6 @@
 import { cpus, freemem, totalmem } from 'os'
 import { current, type MachineFacts } from '../plan.js'
-import { percent as pct } from '../format.js'
+import { clock, percent as pct } from '../format.js'
 import { windowFile } from './history.js'
 
 // The machine's load (TB-Agent-Schedule.md, TB-Agent-Babysit.md): CPU and memory in use, the whole
@@ -72,12 +72,23 @@ export function machineFacts(): MachineFacts {
   return { samples: out.map(({ at, to, cpu, mem }) => ({ at, to, cpu, mem })), memTotal: totalmem() }
 }
 
+const PEAK_MS = 30 * 60_000
+/** The span a status line's peak covers: the last 30 minutes, or since the first sample when sampling began
+ *  inside them (a mirror just started), so a fresh mirror's quiet never reads as half an hour of it. */
+export function peakSpan(rows: { at: number; to: number }[], now: number): string {
+  const first = Math.min(...rows.filter(r => r.to >= now - PEAK_MS).map(r => r.at))
+  return first > now - PEAK_MS + EVERY_MS ? `since ${clock(first)}` : 'in the last 30 min'
+}
+
+/** This machine's samples: the mirror's own while it runs, else the file's (status and babysit). */
+export const localSamples = (now: number): Sample[] => timer ? samples : merged(history.read(now))
+
 /** The machine's load as `typebulb status` states it, from the file: '' while no mirror samples it. */
 export function machineLine(now: number): string {
-  const recent = merged(history.read(now)).filter(s => s.to >= now - 30 * 60_000)
+  const rows = merged(history.read(now)), recent = rows.filter(s => s.to >= now - PEAK_MS)
   const latest = recent.at(-1)
   if (!latest || !current(latest.to, now)) return ''
-  return `Load: CPU ${pct(latest.cpu)} now, peak ${pct(Math.max(...recent.map(s => s.cpu)))} in the last 30 min; memory ${gb(latest.mem)} of ${gb(1)} GB.`
+  return `Load: CPU ${pct(latest.cpu)} now, peak ${pct(Math.max(...recent.map(s => s.cpu)))} ${peakSpan(rows, now)}; memory ${gb(latest.mem)} of ${gb(1)} GB.`
 }
 
 /** Babysit's machine alarm, read at each poll: which kinds fire, which have not yet cleared, and a

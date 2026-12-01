@@ -1,6 +1,6 @@
 import { clock, formatTokens as tokens, percent, sizeText } from '../format.js'
 import { caretHtml } from './icons.js'
-import { barWord, current, widthSteps, type Activity, type AgentFact, type CpuFacts, type MachineFacts, type MemoryFacts, type Projection, type ProjectedBar } from '../plan.js'
+import { barWord, current, widthSteps, type Activity, type AgentFact, type CpuFacts, type MachineFacts, type MemoryFacts, type Projection, type ProjectedBar, type RemoteFacts } from '../plan.js'
 
 // The schedule's chart (TB-Agent-Schedule.md), drawn as HTML so the truth can be laid over the plan:
 // each bar where it is now projected, over a ghost of where it was planned; under the bars, the load
@@ -34,13 +34,14 @@ const todoLine = (a: AgentFact | undefined) => a?.todos ? `todos ${a.todos.done}
 
 /** What the chart lays under the plan: `points` are the orchestrator's measured context, for the axis's
  *  token row. */
-export interface ChartFacts { activity?: Activity[]; points?: { at: number; tokens: number }[]; machine?: MachineFacts; memory?: MemoryFacts; cpu?: CpuFacts }
-/** What the reader opened: the commands that finished a while ago, and the gauges listing what holds them. */
-export interface ChartOpen { earlier?: boolean; memory?: boolean; cpu?: boolean }
+export interface ChartFacts { activity?: Activity[]; points?: { at: number; tokens: number }[]; machine?: MachineFacts; memory?: MemoryFacts; cpu?: CpuFacts; machines?: RemoteFacts[] }
+/** What the reader opened: the commands that finished a while ago, and the gauges listing what holds them
+ *  (`cpu`, `memory` for this machine, `cpu:<name>` for a remote one). */
+export interface ChartOpen { earlier?: boolean; expanded?: string[] }
 
 /** The projected plan and what runs under it as one chart; '' for a plan with no bars. `open`: what the reader
  *  unfolded (the commands that finished over RECENT_MS ago; a gauge's list of what holds it). */
-export function scheduleChart(p: Projection, { activity = [], points = [], machine, memory, cpu }: ChartFacts = {}, open: ChartOpen = {}): string {
+export function scheduleChart(p: Projection, { activity = [], points = [], machine, memory, cpu, machines }: ChartFacts = {}, open: ChartOpen = {}): string {
   const rows: Row[] = p.bars.map(b => {
     const moved = !b.milestone && (Math.abs(b.pStart - b.start) > MIN || Math.abs(b.pEnd - b.end) > MIN)
     const tip = [b.title, b.agent ? `agent "${b.agent.name}"` : '', barWord(b),
@@ -53,7 +54,7 @@ export function scheduleChart(p: Projection, { activity = [], points = [], machi
   rows.push(...p.unplanned.map(a => ({ label: a.name, section: 'Unplanned', start: a.started ?? p.now, end: p.now, box: boxEnd(a), cls: 'v-run', agent: a.id,
     tip: [a.name, 'running; no bar names it', todoLine(a)].filter(Boolean).join('\n') })))
   if (!rows.length) return ''
-  return chart({ rows, activity, agents: p.agents, now: p.now, context: contextAt(p, points), eta: p.eta, machine, memory, cpu, open })
+  return chart({ rows, activity, agents: p.agents, now: p.now, context: contextAt(p, points), eta: p.eta, machine, memory, cpu, machines, open })
 }
 
 // The context at a time: measured up to now (the last response before it), projected after it, where
@@ -75,9 +76,9 @@ function contextAt(p: Projection, points: { at: number; tokens: number }[]): (t:
   }
 }
 
-interface ChartInput { rows: Row[]; activity: Activity[]; agents: AgentFact[]; now: number; context: (t: number) => string; eta?: number; machine?: MachineFacts; memory?: MemoryFacts; cpu?: CpuFacts; open: ChartOpen }
+interface ChartInput { rows: Row[]; activity: Activity[]; agents: AgentFact[]; now: number; context: (t: number) => string; eta?: number; machine?: MachineFacts; memory?: MemoryFacts; cpu?: CpuFacts; machines?: RemoteFacts[]; open: ChartOpen }
 
-function chart({ rows, activity, agents, now, context, eta, machine, memory, cpu, open }: ChartInput): string {
+function chart({ rows, activity, agents, now, context, eta, machine, memory, cpu, machines, open }: ChartInput): string {
   let lo = Math.min(now, ...rows.map(r => Math.min(r.start, r.ghost?.[0] ?? Infinity)))
   let hi = Math.max(now, ...rows.map(r => Math.max(r.end, r.ghost?.[1] ?? -Infinity, r.box ?? -Infinity)))
   if (hi - lo < 30 * MIN) hi = lo + 30 * MIN
@@ -120,30 +121,53 @@ function chart({ rows, activity, agents, now, context, eta, machine, memory, cpu
   // A gauge's figure is the value now; the bars show the history, and the figure's tip gives the peak.
   const widthRow = gauge(String(steps.at(-1)?.[2] ?? 0), 'Agents running', `peak ${peak}`, steps.map(([a, b, n]) => `<div class="gantt-width${n ? '' : ' idle'}" style="left:${pct(a)};width:${width(a, b)};height:${n ? Math.round(n / peak * 100) : 100}%"`
     + ` data-tip="${n} agent${n === 1 ? '' : 's'} running, ${clock(a)} to ${clock(b)}"></div>`))
-  // The machine's load under the agents: the whole machine's, from the mirror's samples.
-  const ss = machine?.samples ?? []
-  const gb = (share: number) => Math.round(share * (machine?.memTotal ?? 0) / 2 ** 30)
-  // A gauge over samples: its figure now (unknown once no mirror has sampled for a minute), its peak in the tip.
-  const load = <S extends { at: number; to: number }>(name: string, rows: S[], of: (s: S) => number, say: (s: S) => string, short: (v: number) => string, attrs = '', now$?: number) => {
-    const segs = rows.map(s => [Math.max(s.at, lo), Math.min(s.to, now), of(s), s] as const).filter(([a, b]) => b > a)
-    // The figure is now: the value the opened list explains when there is one, else the latest sample while current.
-    const last = segs.at(-1), known = now$ !== undefined || !!last && current(last[1], now), v$ = now$ ?? last?.[2] ?? 0, figure = known ? short(v$) : '–'
-    return gauge(figure, name, `peak ${short(Math.max(0, ...segs.map(s => s[2])))}`, segs.map(([a, b, v, s]) => `<div class="gantt-load" style="left:${pct(a)};width:${((b - a) / (hi - lo) * 100).toFixed(3)}%;clip-path:inset(${100 - Math.round(v * 100)}% 0 0 0)"`
-      + ` data-tip="${esc(say(s))}, ${clock(a)} to ${clock(b)}"></div>`), known ? level(v$) : '', attrs)
-  }
-  // CPU and Memory open on a click into what holds them at the latest sample; the rest named, so the rows add up to the figure.
+  // A machine's CPU and Memory gauges over its samples, each opening on a click into what holds it at the latest
+  // listing; `key` tells a remote machine's clicks from this one's, which are bare. `off`: a remote down or
+  // unreadable now, whose figure says so; its off spans are drawn hatched, apart from a gap no mirror sampled.
   const sub = (num: string, name: string, tip: string) => `<div class="gantt-row gantt-sub"><div class="gantt-label">${numLabel(num, esc(name), tip)}</div><div class="gantt-track"></div></div>`
   const named = (h: { label: string; n: number }) => `${h.label}${h.n > 1 ? ` ×${h.n}` : ''}`
-  const cpuTip = cpu ? `${clock(cpu.from)} to ${clock(cpu.at)}, of ${percent(cpu.busy)} in use` : ''
-  const cpuRows = cpu && open.cpu ? [...cpu.holders.map(h => sub(percent(h.share), named(h), cpuTip)), sub(percent(cpu.rest), 'everything else', cpuTip),
-    sub(percent(cpu.brief), 'too brief to name', `${cpuTip}: processes started and gone within it`)].join('') : ''
-  const memTip = memory ? `at ${clock(memory.at)}, of ${sizeText(memory.usedMb)} in use` : ''
-  const memRest = memory ? Math.max(0, memory.usedMb - memory.holders.reduce((n, h) => n + h.mb, 0)) : 0
-  const memRows = memory && open.memory ? [...memory.holders.map(h => sub(sizeText(h.mb), named(h), memTip)), sub(sizeText(memRest), 'everything else', memTip)].join('') : ''
-  const opener = (name: string, facts: unknown, on?: boolean) => facts ? `${name}${caretHtml(!!on)}` : name
-  const memShare = memory && machine?.memTotal ? memory.usedMb * 2 ** 20 / machine.memTotal : undefined
-  const gauges = widthRow + load(opener('CPU', cpu, open.cpu), ss, s => s.cpu, s => `CPU ${percent(s.cpu)}`, percent, cpu ? ' data-expand="cpu"' : '', cpu?.busy) + cpuRows
-    + load(opener('Memory', memory, open.memory), ss, s => s.mem, s => `Memory ${gb(s.mem)} of ${gb(1)} GB`, v => `${gb(v)}/${gb(1)} GB`, memory ? ' data-expand="memory"' : '', memShare) + memRows
+  const gaugesOf = (m: MachineFacts | undefined, memory: MemoryFacts | undefined, cpu: CpuFacts | undefined, key = '', off?: { word: string; tip: string }) => {
+    const ss = m?.samples ?? [], up = ss.filter(s => !s.off)
+    const gb = (share: number) => Math.round(share * (m?.memTotal ?? 0) / 2 ** 30)
+    const offParts = ss.filter(s => s.off).map(s => [Math.max(s.at, lo), Math.min(s.to, now), s] as const).filter(([a, b]) => b > a)
+      .map(([a, b, s]) => `<div class="gantt-load-off${s.off === 'unknown' ? ' unknown' : ''}" style="left:${pct(a)};width:${((b - a) / (hi - lo) * 100).toFixed(3)}%"`
+        + ` data-tip="${esc(`${s.off === 'down' ? 'Down' : 'Unreadable'}${s.reason ? `: ${s.reason}` : ''}, ${span(a, b)}`)}"></div>`)
+    // A gauge over samples: its figure now (unknown once no mirror has sampled for a minute), its peak in the tip.
+    // Each stretch reaches a pixel into the next: stretches meeting at a fraction of a pixel left a hairline
+    // between them, read as gaps. A real gap, minutes with no mirror, is still drawn.
+    const load = (name: string, of: (s: MachineFacts['samples'][number]) => number, say: (s: MachineFacts['samples'][number]) => string, short: (v: number) => string, attrs = '', now$?: number) => {
+      const segs = up.map(s => [Math.max(s.at, lo), Math.min(s.to, now), of(s), s] as const).filter(([a, b]) => b > a)
+      // The figure is now: the value the opened list explains when there is one, else the latest sample while current.
+      const last = segs.at(-1), known = !off && (now$ !== undefined || !!last && current(last[1], now)), v$ = now$ ?? last?.[2] ?? 0
+      return gauge(off?.word ?? (known ? short(v$) : '–'), name, off?.tip ?? `peak ${short(Math.max(0, ...segs.map(s => s[2])))}`,
+        [...segs.map(([a, b, v, s]) => `<div class="gantt-load" style="left:${pct(a)};width:calc(${((b - a) / (hi - lo) * 100).toFixed(3)}% + 1px);clip-path:inset(${100 - Math.round(v * 100)}% 0 0 0)"`
+          + ` data-tip="${esc(say(s))}, ${clock(a)} to ${clock(b)}"></div>`), ...offParts], off?.word === 'down' ? ' lvl-err' : known ? level(v$) : '', attrs)
+    }
+    const k = (g: string) => key ? `${g}:${key}` : g
+    const isOpen = (g: string) => !!open.expanded?.includes(k(g))
+    const opener = (name: string, facts: unknown, on: boolean) => facts ? `${name}${caretHtml(on)}` : name
+    const cpuTip = cpu ? `${clock(cpu.from)} to ${clock(cpu.at)}, of ${percent(cpu.busy)} in use` : ''
+    const cpuRows = cpu && isOpen('cpu') ? [...cpu.holders.map(h => sub(percent(h.share), named(h), cpuTip)), sub(percent(cpu.rest), 'everything else', cpuTip),
+      sub(percent(cpu.brief), 'too brief to name', `${cpuTip}: processes started and gone within it`)].join('') : ''
+    const memTip = memory ? `at ${clock(memory.at)}, of ${sizeText(memory.usedMb)} in use` : ''
+    const memRest = memory ? Math.max(0, memory.usedMb - memory.holders.reduce((n, h) => n + h.mb, 0)) : 0
+    const memRows = memory && isOpen('memory') ? [...memory.holders.map(h => sub(sizeText(h.mb), named(h), memTip)), sub(sizeText(memRest), 'everything else', memTip)].join('') : ''
+    const memShare = memory && m?.memTotal ? memory.usedMb * 2 ** 20 / m.memTotal : undefined
+    return load(opener('CPU', cpu, isOpen('cpu')), s => s.cpu, s => `CPU ${percent(s.cpu)}`, percent, cpu ? ` data-expand="${k('cpu')}"` : '', cpu?.busy) + cpuRows
+      + load(opener('Memory', memory, isOpen('memory')), s => s.mem, s => `Memory ${gb(s.mem)} of ${gb(1)} GB`, v => `${gb(v)}/${gb(1)} GB`, memory ? ` data-expand="${k('memory')}"` : '', memShare) + memRows
+  }
+  // Each machine under its name, this one first, once a project names others; agents run on this one only.
+  // An idle remote beside a busy machine is a cue: its note in the warning colour, its gauges dimmed.
+  const machineHead = (name: string, note = '', cue = '') => `<div class="gantt-row gantt-machine"><div class="gantt-label"${cue ? ` title="${esc(cue)}"` : ''}>${esc(name)}${note ? `<span class="gantt-sec-note${cue ? ' cue' : ''}"> · ${esc(note)}</span>` : ''}</div><div class="gantt-track"></div></div>`
+  const local = gaugesOf(machine, memory, cpu)
+  const gauges = widthRow + (machines?.length ? machineHead('this machine') + local + machines.map(m => {
+    const off = m.state === 'down' ? { word: 'down', tip: `${m.reason ?? ''}${m.since !== undefined ? `, since ${clock(m.since)}` : ''}` } : m.state === 'unknown' ? { word: '–', tip: m.reason ?? '' } : undefined
+    const idle = m.idle && `idle since ${clock(m.idle.since)} while this machine averaged ${percent(m.idle.localAvg)}`
+    const head = machineHead(m.name, m.state === 'down' && m.since !== undefined ? `down since ${clock(m.since)}` : m.state === 'unknown' ? m.reason ?? '' : idle || '',
+      idle ? `Up, CPU under 10% since ${clock(m.idle!.since)}, while this machine averaged ${percent(m.idle!.localAvg)} over the last 10 min` : '')
+    const rows = gaugesOf(m, m.memory, m.cpu, m.name, off)
+    return head + (idle ? `<div class="gantt-idle">${rows}</div>` : rows)
+  }).join('') : local)
   const fold = (n: number) => n ? `<div class="gantt-row gantt-fold" data-fold><div class="gantt-label">${caretHtml(!!open.earlier)}${n} quiet for ${RECENT_MS / 60_000} min</div><div class="gantt-track"></div></div>` : ''
   // Each agent's commands as its busy stretches, the orchestrator first; agents quiet for RECENT_MS fold under one line.
   const actRow = (a: Activity) => `<div class="gantt-row${a.agent ? ' has-agent' : ''}"${a.agent ? ` data-agent="${esc(a.agent)}"` : ''}><div class="gantt-label" title="${esc(a.who)}">${esc(a.who)}</div><div class="gantt-track">`

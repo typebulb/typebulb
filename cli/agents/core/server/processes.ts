@@ -33,23 +33,29 @@ const PS = "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ 
   + "c = [long]($_.UserModeTime + $_.KernelModeTime); a = $_.CommandLine } } | ConvertTo-Json -Compress"
 
 // ps's [dd-][hh:]mm:ss[.ss], in ms.
-const clockMs = (s: string) => {
+export const clockMs = (s: string) => {
   const [d, rest] = s.includes('-') ? s.split('-') : ['0', s]
   return (Number(d) * 86_400 + rest!.split(':').reduce((n, p) => n * 60 + Number(p), 0)) * 1000
 }
 
+/** The rows of `Get-CimInstance Win32_Process` as PS (above) shapes them, here or on a remote machine. */
+export type CimRow = { p: number; q: number; n: string; s: number; m: number; c: number; a?: string | null }
+export const procsFromCim = (rows: CimRow[]): Proc[] =>
+  rows.map(r => ({ pid: r.p, ppid: r.q, name: r.n, start: r.s, mb: r.m / 2 ** 20, cpuMs: r.c / 10_000, cmd: r.a ?? '' }))
+/** `ps`'s `pid ppid rss time etime command` lines; the program's name is the command's first word. */
+export const procsFromPs = (text: string, now: number): Proc[] => text.split('\n').flatMap(l => {
+  const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(l)
+  return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), name: m[6]!.split(/\s/)[0]!.split('/').pop()!, start: now - clockMs(m[5]!), mb: Number(m[3]) / 1024, cpuMs: clockMs(m[4]!), cmd: m[6]! }] : []
+})
+
 /** Every process: its name, its parent, when it started, its memory, and the CPU time it has used. */
 export async function listProcesses(): Promise<Proc[]> {
   if (process.platform === 'win32') {
-    let rows: { p: number; q: number; n: string; s: number; m: number; c: number; a: string | null }[] = []
+    let rows: CimRow[] = []
     try { const j = JSON.parse(await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS]) || '[]'); rows = Array.isArray(j) ? j : [j] } catch {}
-    return rows.map(r => ({ pid: r.p, ppid: r.q, name: r.n, start: r.s, mb: r.m / 2 ** 20, cpuMs: r.c / 10_000, cmd: r.a ?? '' }))
+    return procsFromCim(rows)
   }
-  const now = Date.now()
-  return (await run('ps', ['-axww', '-o', 'pid=,ppid=,rss=,time=,etime=,command='])).split('\n').flatMap(l => {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(l)
-    return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), name: m[6]!.split(/\s/)[0]!.split('/').pop()!, start: now - clockMs(m[5]!), mb: Number(m[3]) / 1024, cpuMs: clockMs(m[4]!), cmd: m[6]! }] : []
-  })
+  return procsFromPs(await run('ps', ['-axww', '-o', 'pid=,ppid=,rss=,time=,etime=,command=']), Date.now())
 }
 
 const norm = (s: string) => s.replace(/\\/g, '/').toLowerCase().replace(/\/$/, '')
@@ -111,10 +117,27 @@ export function groupProcesses(procs: Proc[], roots: string[]): Group[] {
 
 const isHeavy = (g: Group) => g.mb >= HEAVY_MB
 
+/** One listing of a machine's processes, the memory in use when it was taken (MB), and the CPU over the span
+ *  since the listing before: each process's share, and the machine meter's over the same span. */
+export interface Listing { at: number; procs: Proc[]; usedMb: number; cpu?: { from: number; busy: number; share: Map<Proc, number> } }
+
+/** A listing taken at `at`, its CPU shares read against `prev` with the meter's `busy` over the span between. */
+export function listingOf(procs: Proc[], at: number, usedMb: number, cores: number, prev?: Listing, busy?: number): Listing {
+  if (!prev || busy === undefined) return { at, procs, usedMb }
+  const before = new Map(prev.procs.map(p => [p.pid, p]))
+  const wall = (at - prev.at) * cores, from = prev.at, share = new Map<Proc, number>()
+  for (const p of procs) {
+    if (p.name === 'System Idle Process') continue
+    // CPU in the span: since the last listing, or all of it for a process started within the span.
+    const q = before.get(p.pid), ms = q && Math.abs(q.start - p.start) < SAME_START_MS ? p.cpuMs - q.cpuMs : p.start >= from - SAME_START_MS ? p.cpuMs : 0
+    if (ms > 0 && wall > 0) share.set(p, ms / wall)
+  }
+  return { at, procs, usedMb, cpu: { from, busy, share } }
+}
+
 const roots = new Set<string>()
-// The latest listing, its project groups, the memory in use when it was taken (MB), and the CPU over the span
-// since the listing before: each process's share, and the machine meter's over the same span.
-let latest: { at: number; procs: Proc[]; groups: Group[]; usedMb: number; cpu?: { from: number; busy: number; share: Map<Proc, number> } } | undefined
+// The latest listing of this machine, with its project groups.
+let latest: (Listing & { groups: Group[] }) | undefined
 let meter: ReturnType<typeof loadMeter> | undefined
 let busy = false
 let timer: ReturnType<typeof setInterval> | undefined
@@ -125,20 +148,8 @@ async function sample() {
   try {
     const procs = await listProcesses()
     if (!procs.length) return
-    const at = Date.now(), busy = meter?.().cpu
-    const prev = latest && new Map(latest.procs.map(p => [p.pid, p]))
-    let cpu: NonNullable<typeof latest>['cpu']
-    if (latest && prev && busy !== undefined) {
-      const wall = (at - latest.at) * cpus().length, from = latest.at, share = new Map<Proc, number>()
-      for (const p of procs) {
-        if (p.name === 'System Idle Process') continue
-        // CPU in the span: since the last listing, or all of it for a process started within the span.
-        const q = prev.get(p.pid), ms = q && Math.abs(q.start - p.start) < SAME_START_MS ? p.cpuMs - q.cpuMs : p.start >= from - SAME_START_MS ? p.cpuMs : 0
-        if (ms > 0 && wall > 0) share.set(p, ms / wall)
-      }
-      cpu = { from, busy, share }
-    }
-    latest = { at, procs, groups: groupProcesses(procs, [...roots]), usedMb: (totalmem() - freemem()) / 2 ** 20, cpu }
+    const l = listingOf(procs, Date.now(), (totalmem() - freemem()) / 2 ** 20, cpus().length, latest, meter?.().cpu)
+    latest = { ...l, groups: groupProcesses(procs, [...roots]) }
   } finally { busy = false }
 }
 
@@ -162,34 +173,45 @@ export function heldProcesses(root: string): HeldGroup[] {
 /** What held the machine's memory at the latest sample: the biggest holders, the project's processes by what
  *  they run and every other program by name, with the memory in use then, so the rest can be named. */
 export function memoryFacts(root: string, most = 6): MemoryFacts | undefined {
-  if (!latest || !current(latest.at, Date.now())) return undefined
-  const mine = projectProcesses(latest.procs, [root]), project = root.replace(/[\\/]+$/, '').split(/[\\/]/).pop()!
-  const by = new Map<string, MemoryFacts['holders'][number]>()
-  for (const p of latest.procs) {
-    const label = mine.has(p) ? `${project}: ${processLabel(p.cmd)}` : p.name
-    const h = by.get(label) ?? { label, n: 0, mb: 0, project: mine.has(p) }
-    by.set(label, { ...h, n: h.n + 1, mb: h.mb + p.mb })
-  }
-  const holders = [...by.values()].sort((x, y) => y.mb - x.mb).slice(0, most).map(h => ({ ...h, mb: Math.round(h.mb) }))
-  return { at: latest.at, usedMb: Math.round(latest.usedMb), holders }
+  return latest && current(latest.at, Date.now()) ? memoryOf(latest, root, most) : undefined
 }
 
 /** What used the machine's CPU over the latest sample's span: the busiest, the project's processes by what they
  *  run and every other program by name, the rest seen, and what no listing saw (a process started and gone
  *  within the span), so the rows add up to the meter's figure for the same span. */
 export function cpuFacts(root: string, most = 6): CpuFacts | undefined {
-  const c = latest?.cpu
-  if (!latest || !c || !current(latest.at, Date.now())) return undefined
-  const mine = projectProcesses(latest.procs, [root]), project = root.replace(/[\\/]+$/, '').split(/[\\/]/).pop()!
-  const by = new Map<string, CpuFacts['holders'][number]>()
+  return latest && current(latest.at, Date.now()) ? cpuOf(latest, root, most) : undefined
+}
+
+// A holder's name: the project's processes by what they run, every other program by its name. With no `root`
+// (a remote machine, whose project folder is not known here) every process is named by its program.
+function namer(l: Listing, root?: string) {
+  const mine = root ? projectProcesses(l.procs, [root]) : new Map<Proc, string>()
+  const project = root?.replace(/[\\/]+$/, '').split(/[\\/]/).pop()
+  return (p: Proc) => ({ label: mine.has(p) ? `${project}: ${processLabel(p.cmd)}` : p.name, project: mine.has(p) })
+}
+
+export function memoryOf(l: Listing, root?: string, most = 6): MemoryFacts {
+  const name = namer(l, root), by = new Map<string, MemoryFacts['holders'][number]>()
+  for (const p of l.procs) {
+    const { label, project } = name(p), h = by.get(label) ?? { label, n: 0, mb: 0, project }
+    by.set(label, { ...h, n: h.n + 1, mb: h.mb + p.mb })
+  }
+  const holders = [...by.values()].sort((x, y) => y.mb - x.mb).slice(0, most).map(h => ({ ...h, mb: Math.round(h.mb) }))
+  return { at: l.at, usedMb: Math.round(l.usedMb), holders }
+}
+
+export function cpuOf(l: Listing, root?: string, most = 6): CpuFacts | undefined {
+  const c = l.cpu
+  if (!c) return undefined
+  const name = namer(l, root), by = new Map<string, CpuFacts['holders'][number]>()
   for (const [p, s] of c.share) {
-    const label = mine.has(p) ? `${project}: ${processLabel(p.cmd)}` : p.name
-    const h = by.get(label) ?? { label, n: 0, share: 0, project: mine.has(p) }
+    const { label, project } = name(p), h = by.get(label) ?? { label, n: 0, share: 0, project }
     by.set(label, { ...h, n: h.n + 1, share: h.share + s })
   }
   const all = [...by.values()].sort((x, y) => y.share - x.share), seen = all.reduce((n, h) => n + h.share, 0)
   const holders = all.slice(0, most), shown = holders.reduce((n, h) => n + h.share, 0)
-  return { from: c.from, at: latest.at, busy: c.busy, holders, rest: seen - shown, brief: Math.max(0, c.busy - seen) }
+  return { from: c.from, at: l.at, busy: c.busy, holders, rest: seen - shown, brief: Math.max(0, c.busy - seen) }
 }
 
 /** The project's heavy groups running now, read live, heaviest first. */

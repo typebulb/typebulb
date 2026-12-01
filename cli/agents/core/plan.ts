@@ -304,7 +304,12 @@ export function activityOf(runs: (LaneRun & { who: string; agent?: string })[], 
 /** Everything the schedule reads, gathered on the server: the plans as posted, the agents, the
  *  context, and the checks lane. */
 /** The machine's CPU and memory in use, as shares of the whole, each sample from `at` to `to`. */
-export interface MachineFacts { samples: { at: number; to: number; cpu: number; mem: number }[]; memTotal: number }
+export interface MachineFacts { samples: { at: number; to: number; cpu: number; mem: number; off?: 'down' | 'unknown'; reason?: string }[]; memTotal: number }
+/** A machine named in TB_MACHINES (TB-Agent-Machines.md): its samples, an `off` span drawn as such, its state now, and what
+ *  held it at its latest listing. `since`: when it went off. */
+export interface RemoteFacts extends MachineFacts { name: string; state: 'up' | 'down' | 'unknown'; reason?: string; since?: number; memory?: MemoryFacts; cpu?: CpuFacts
+  /** Up and idle while this machine works hard: since when, and this machine's average CPU meanwhile. */
+  idle?: { since: number; localAvg: number } }
 /** A group of the project's processes holding much memory: what it runs, how many, and their memory together (MB). */
 export interface HeldGroup { label: string; n: number; mb: number }
 /** What held the machine's memory at one sample: the biggest holders (the project's processes by what they run,
@@ -317,7 +322,7 @@ export interface CpuFacts { from: number; at: number; busy: number; holders: { l
  *  is unknown now. */
 export const current = (sampledTo: number, now: number) => sampledTo >= now - MIN
 // `machine` and `processes` only from the mirror, which samples while it runs.
-export interface ScheduleFacts { plans: { at: number; text: string }[]; agents: AgentFact[]; context: ContextFacts; lanes: Lane[]; activity: Activity[]; machine?: MachineFacts; held?: HeldGroup[]; memory?: MemoryFacts; cpu?: CpuFacts }
+export interface ScheduleFacts { plans: { at: number; text: string }[]; agents: AgentFact[]; context: ContextFacts; lanes: Lane[]; activity: Activity[]; machine?: MachineFacts; held?: HeldGroup[]; memory?: MemoryFacts; cpu?: CpuFacts; machines?: RemoteFacts[] }
 
 /** The plan's versions: a fence posted again word for word (a compaction carries a reply forward) is
  *  the same version. */

@@ -70,6 +70,7 @@ export interface ComposerRecipe { name: string; description: string; hidden?: bo
 // import the concrete component (which would re-introduce a child→host cycle).
 export interface IMessageList {
   stickToBottomNextRender(): void
+  toTopNextRender(): void
 }
 
 // The host surface the child components (status pills, message list) talk to. Root implements it; the
@@ -116,6 +117,9 @@ export interface IRoot {
   // into the child it spawned. Empty on every harness without children.
   children: ChildRow[]
   openChild(id: string): void
+  // The open child's page, which the message list draws above that child's transcript; null with no
+  // child open.
+  childPage(): { view(): VElement } | null
   // The attached session's tag threads (TB-Agent-Board.md), from the board pill's tick, and an open
   // ask's answer row: the message list puts one under the reply that asked.
   threads: TagThread[]

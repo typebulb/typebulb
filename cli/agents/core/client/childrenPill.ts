@@ -20,8 +20,7 @@ export class ChildrenPill extends ComboboxPill<ChildRow> {
   // The open child. Resolved from poll's `child` rather than held locally: the server owns which file
   // it drains, so a reload finds the pill wearing what is actually on screen.
   viewing: ChildRow | null = null
-  // The open child's Status view (public, so domeleon discovers it). A row's status link opens it;
-  // the row itself opens the transcript.
+  // The open child's page (public, so domeleon discovers it), its transcript folded under it.
   status = new ChildStatusView()
   // The rows' order as the menu opened. Running agents write constantly, so ordering by recency
   // while it is open moved rows out from under the pointer; it re-sorts on the next open.
@@ -98,18 +97,18 @@ export class ChildrenPill extends ComboboxPill<ChildRow> {
     this.viewing = this.#viewingId ? this.children.find(c => c.id === this.#viewingId) ?? null : null
   }
 
-  // `status` opens the child on its Status view; without it, the transcript.
-  async openChild(id: string, status = false) {
+  // A child opens on its page, at the top, its transcript folded.
+  async openChild(id: string) {
     this.close()
     this.parent.leaveViews()                           // a child picked is what to show, not a view over it
-    this.parent.messageList.stickToBottomNextRender()   // land at the child's tail, not the old scroll
+    this.parent.messageList.toTopNextRender()
     this.#swaps++
     try {
       await tb.server.openChild(id)
       this.#swaps++
       this.#viewingId = id                             // the poll confirms; this is just the same tick
       this.#resolveViewing()
-      this.status.show(status)
+      this.status.reset()
       this.update()
     } catch (err) { console.error('[mirror] openChild failed', err) }
     void this.refresh()
@@ -117,7 +116,6 @@ export class ChildrenPill extends ComboboxPill<ChildRow> {
 
   async closeChild() {
     this.parent.messageList.stickToBottomNextRender()
-    this.status.open = false
     this.#swaps++
     try {
       await tb.server.closeChild()
@@ -217,10 +215,6 @@ export class ChildrenPill extends ComboboxPill<ChildRow> {
       // A failing child's count is whatever it reached before; that it is failing is the news.
       c.failing ? span({ class: 'children-tokens failing', title: 'Its latest reply is an API error, not the model\'s' }, 'error')
         : span({ class: 'children-tokens' }, c.tokens ? formatTokens(c.tokens) : ''),
-      span({
-        class: 'children-status-link',
-        onClick: (e: MouseEvent) => { e.stopPropagation(); void this.openChild(c.id, true) },
-      }, 'status'),
     )
   }
 }

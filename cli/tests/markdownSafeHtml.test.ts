@@ -57,6 +57,16 @@ describe('safe-HTML allowlist', () => {
     expect(html).toContain('&amp;nope')     // bare & before a non-entity word is escaped
   })
 
+  it('links a backticked absolute path to the file, in a prompt and a reply, and leaves a fence and a relative path alone', () => {
+    expect(mdRenderToHtml('see `C:/Code/x/brief.md`')).toContain('<a href="C:/Code/x/brief.md"><code>C:/Code/x/brief.md</code></a>')
+    const html = mdUserRenderToHtml('read `C:/Code/x/brief.md`, then `C:\\Code\\y.md`, not `npm test` or `a/b.ts`\n\n\`\`\`\nC:/Code/z.md\n\`\`\`')
+    expect(html).toContain('<a href="C:/Code/x/brief.md"><code>C:/Code/x/brief.md</code></a>')
+    expect(html).toContain('<a href="C:/Code/y.md"><code>C:\\Code\\y.md</code></a>')
+    expect(html).toContain('<code>npm test</code>')
+    expect(html).not.toContain('href="a/b.ts"')
+    expect(html).not.toContain('href="C:/Code/z.md"')
+  })
+
   it('renders raw HTML as literal source in a user turn (the user parser keeps html off)', () => {
     const html = mdUserRenderToHtml(details)
     expect(html).not.toContain('<details>')

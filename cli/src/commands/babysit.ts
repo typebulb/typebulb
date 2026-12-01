@@ -7,10 +7,11 @@ import { callerScope, sessionToWatch, sessionChildren, sessionStatus, sessionSlo
 import { sessionThreads } from '../../agents/core/server/board.js'
 import { sessionBackground } from '../../agents/core/server/tagIndex.js'
 import { sessionSchedule } from '../../agents/core/server/schedule.js'
-import { babysitEvents } from '../../agents/core/childStatus.js'
+import { babysitEvents, standingStreaks } from '../../agents/core/childStatus.js'
 import { latestProjection, scheduleEvents } from '../../agents/core/plan.js'
 import { heavyProcesses, heavyText } from '../../agents/core/server/processes.js'
 import { machineAlarm, type LoadKind } from '../../agents/core/server/machine.js'
+import { remoteEvents } from '../../agents/core/server/machines.js'
 import { childAdapters } from './status.js'
 
 const POLL_MS = 10_000
@@ -104,7 +105,12 @@ export async function runBabysit(mode: string | undefined, slowMs?: number, hook
     const machine = alarm(Date.now())
     for (const k of machine.firing) events.set(`machine:${k}`, fired.includes(`machine:${k}`) ? ''
       : machine.line(k, (hs => hs.length ? `Heaviest in ${cwd}: ${heavyText(hs, 3)}.` : "None of it is this project's processes.")(await heaviest())))
-    const held = (key: string) => key.startsWith('machine:') && machine.held(key.slice(8) as LoadKind)
+    // The machines a project names (TB-Agent-Machines.md): one down a full minute, and its return once that has woken.
+    // Read before the cleared keys leave the fired list, so the return is still seen as one.
+    const remote = remoteEvents(Date.now(), fired)
+    for (const [k, t] of remote.events) events.set(k, fired.includes(k) ? '' : t)
+    const streaks = standingStreaks(reports)
+    const held = (key: string) => key.startsWith('machine:') && machine.held(key.slice(8) as LoadKind) || remote.held(key) || streaks.has(key)
     // What stays fired besides what still stands: an alarm not yet cleared.
     const kept = (keys: string[]) => [...new Set([...keys, ...fired.filter(held)])]
     // Answers lead: the highest-value event shouldn't sit among the others.

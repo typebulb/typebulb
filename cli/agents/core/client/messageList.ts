@@ -234,6 +234,13 @@ export class MessageList extends Component {
     this.#stuckToBottom = true
   }
 
+  /** Land at the top on the next render: a child's page opens at its header, not its tail. */
+  toTopNextRender() {
+    this.#stuckToBottom = false
+    this.#toTop = true
+  }
+  #toTop = false
+
   // ===== apply() dispatch =====
 
   // Consecutive user sends (no assistant turn between) are one intent split across messages — fold into a
@@ -409,7 +416,8 @@ export class MessageList extends Component {
 
   scrollSoon() {
     requestAnimationFrame(() => {
-      if (this.scrollEl && this.#stuckToBottom) this.scrollEl.scrollTop = this.scrollEl.scrollHeight
+      if (this.scrollEl && this.#toTop) { this.scrollEl.scrollTop = 0; this.#toTop = false }
+      else if (this.scrollEl && this.#stuckToBottom) this.scrollEl.scrollTop = this.scrollEl.scrollHeight
     })
   }
 
@@ -461,6 +469,9 @@ export class MessageList extends Component {
     // A little branding at the top of every conversation — synthetic content that scrolls with the
     // transcript (fills the emptiness of a fresh chat, sits above the history on a long one). Not a
     // Msg: it stays out of turn-grouping, search, and turn-representation selection.
+    // A child open: its page leads, in the masthead's place, above its transcript.
+    const child = this.parent.childPage()
+    if (child) return [child.view(), ...out]
     out.unshift(this.#masthead())
     // The composer driver's in-flight assistant message (TB-Agent-Composer.md): one ephemeral bubble
     // after the transcript, continuing the current turn's stripe. NOT a Msg — it never joins
@@ -683,7 +694,9 @@ export class MessageList extends Component {
     const body = this.expandedScriptCalls.has(id)
       ? div({ class: 'script-calls' }, run.flatMap(m => m.tools.map(t => this.tool(t))))
       : undefined
-    const label = `${n} call${n === 1 ? '' : 's'} from scripts: ${toolTally(run)}`
+    // A command that failed inside a script is the script's outcome, said on its row.
+    const failed = run.reduce((k, m) => k + m.tools.filter(t => t.isError).length, 0)
+    const label = [`${n} call${n === 1 ? '' : 's'} from scripts: ${toolTally(run)}`, failed ? span({ class: 'cs-pill bad script-failed' }, `${failed} failed`) : null]
     return this.#collapsibleRow(`script-calls-${id}`, turnIdx, this.expandedScriptCalls, id, label, head, body, 'trace-only')
   }
 

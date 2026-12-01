@@ -11,7 +11,7 @@
  */
 
 import { spawn } from 'child_process'
-import { readdir, readFile, writeFile, unlink, mkdir } from 'fs/promises'
+import { readdir, readFile, writeFile, unlink, mkdir, rename } from 'fs/promises'
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync } from 'fs'
 import * as path from 'path'
 import { fileURLToPath } from 'url'
@@ -233,6 +233,14 @@ export function isAlive(pid: number): boolean {
   }
 }
 
+// An entry is written whole and renamed into place: a registry read mid-write saw half a file, took it
+// for garbage and unregistered a live server, which then served on unfindable (a restart, 2026-12-01).
+async function writeWhole(p: string, text: string) {
+  const tmp = `${p}.${process.pid}.tmp`
+  await writeFile(tmp, text)
+  await rename(tmp, p)
+}
+
 /**
  * Record a running server. Called by the runner once it's actually listening, so the
  * entry carries the TRUE bound port — not a pre-spawn guess that a port race could
@@ -244,7 +252,7 @@ export async function registerServer(entry: BulbServer): Promise<void> {
   // can register unversioned.
   try {
     await mkdir(serversDir(), { recursive: true })
-    await writeFile(entryPath(entry.pid), JSON.stringify({ version: VERSION, ...entry }))
+    await writeWhole(entryPath(entry.pid), JSON.stringify({ version: VERSION, ...entry }))
   } catch {
     warnStateDirOnce()   // unregistered: logs/wait/send/stop can't resolve it, but it serves anyway
   }
@@ -262,7 +270,7 @@ export async function recordDenial(pid: number, cap: string): Promise<void> {
     const entry = JSON.parse(await readFile(p, 'utf8')) as BulbServer
     if (entry.denied === cap) return
     entry.denied = cap
-    await writeFile(p, JSON.stringify(entry))
+    await writeWhole(p, JSON.stringify(entry))
   } catch { /* entry gone / unreadable ⇒ skip */ }
 }
 

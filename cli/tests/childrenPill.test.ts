@@ -1,17 +1,18 @@
 import { describe, it, expect } from 'vitest'
-import { mkdtempSync, writeFileSync, appendFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { byAncestry } from '../agents/core/order.js'
-import { childDigest, editedFiles, commandsOf, notable, quietRuns, quietRunsLine, babysitEvents, fileTouches, sharedFiles, agentReport, statusText, overviewText, laneRuns, NO_GIT } from '../agents/core/childStatus.js'
+import { childDigest, editedFiles, commandsOf, notable, quietRuns, quietRunsLine, babysitEvents, standingStreaks, fileTouches, sharedFiles, agentReport, statusText, overviewText, laneRuns, NO_GIT } from '../agents/core/childStatus.js'
 import { tagsIn, tagsOf, threadsOf, briefOf, splitAtAsks } from '../agents/core/tags.js'
 import { sessionTags, sessionBackground, sessionPlanFacts } from '../agents/core/server/tagIndex.js'
 import { ClaudeAdapter } from '../agents/claude/server/adapter.js'
 import { isRead, commandLabel } from '../agents/core/shell.js'
-import { checkFiles } from '../agents/core/server/childReport.js'
+import { checkFiles, repoMap } from '../agents/core/server/childReport.js'
 import { parseGantt, projectPlan, scheduleEvents, ganttFences, contextFacts, planLines, datedGantt, activityOf, type AgentFact } from '../agents/core/plan.js'
 import { scheduleChart } from '../agents/core/client/gantt.js'
 import { machineLine } from '../agents/core/server/machine.js'
+import { loadLine, remoteEvents } from '../agents/core/server/machines.js'
 import { inProject, processLabel, groupProcesses } from '../agents/core/server/processes.js'
 import type { Event } from '../agents/core/events.js'
 import type { ChildRow } from '../agents/core/client/types.js'
@@ -113,6 +114,22 @@ describe('commandsOf', () => {
 
 describe('sharedFiles', () => {
   const row = (id: string, label: string) => ({ id, label, file: '', mtime: 0, depth: 1, stopped: false, state: 'done' as const })
+  // Builders in their own worktrees edit copies of one file: shared by the path it lands as, never blind.
+  it('shares one file edited in two worktrees by the path it lands as, and finds no blind write across them', () => {
+    const root = mkdtempSync(join(tmpdir(), 'tb-repo-'))
+    mkdirSync(join(root, '.git', 'worktrees', 'b1'), { recursive: true })
+    for (const b of ['b1', 'b2']) {
+      mkdirSync(join(root, 'ws', b, 'src'), { recursive: true })
+      writeFileSync(join(root, 'ws', b, '.git'), `gitdir: ${join(root, '.git', 'worktrees', b)}\n`)
+    }
+    const repos = repoMap(root, ['ws/b1/src/x.ts', 'ws/b2/src/x.ts', 'src/y.ts'])
+    expect(['ws/b1/src/x.ts', 'ws/b2/src/x.ts', 'src/y.ts'].map(repos.lands)).toEqual(['src/x.ts', 'src/x.ts', 'src/y.ts'])
+    expect(repos.at('ws/b1/src/x.ts')).toMatchObject({ rel: 'src/x.ts' })
+    const write = (p: string, at: number) => ({ path: p, at, whole: true })
+    const shared = sharedFiles([{ id: 'A', writes: [write('ws/b1/src/x.ts', min)], reads: [] }, { id: 'B', writes: [write('ws/b2/src/x.ts', 2 * min)], reads: [] }], repos.lands)
+    expect(shared.writers.get('src/x.ts')!.map(w => [w.id, w.path])).toEqual([['A', 'ws/b1/src/x.ts'], ['B', 'ws/b2/src/x.ts']])
+    expect(shared.blind).toEqual([])
+  })
   // The overwritten audit: B replaced the file over A's rewrite without reading it after.
   it('marks a whole-file write over another agent\'s with no read between as blind, in both reports', () => {
     const a = childDigest([brief, call('w', 'Write', { file_path: 'C:/p/docs/T.md', content: 'A' }), result('w', '', 10 * min)])
@@ -207,15 +224,18 @@ describe('statusText', () => {
     expect([t.shellReads.map(r => r.path), t.edited]).toEqual([['tests/scratch/msu/plans.pdf', 'C:/q/a.md'], [{ path: 'docs/old.md', deleted: true }]])
   })
 
-  // The agent's own words, one line each. A finished agent's closing text is its report, not narration.
-  it('lists its narration by first line, without a finished agent\'s report', () => {
+  // What it said, did (a call in its own words) and was told, in order. A finished agent's closing text is its report.
+  it('keeps a timeline of what it said, did and was told, without a finished agent\'s report', () => {
     const say = (text: string, at: number): Event => ({ type: 'assistant', text, thinking: '', tools: [], live: false, at })
-    const d = childDigest([brief, say('Reading the plans.\nThen the specs.', min), call('a', 'Bash', { command: 'npm test' }, min), result('a', 'ok', min),
-      say('All done.\nDetails follow.', 2 * min)])
-    const text = (state: 'running' | 'done') => statusText(agentReport({ id: 'x', label: 'x', file: '', mtime: 0, depth: 1, stopped: false, state }, d, nofiles,
-      { writers: new Map(), blind: [] }, new Map(), true), 3 * min)
-    expect(text('running')).toMatch(/\nNarration:\n {2}Reading the plans\.\n {2}All done\.\nFiles written/)
-    expect(text('done')).toMatch(/\nNarration:\n {2}Reading the plans\.\nFiles written/)
+    const told = (text: string, at: number): Event => ({ type: 'user', text, at } as Event)
+    const d = childDigest([brief, say('Reading the plans.\nThen the specs.', min), call('a', 'REPL', { code: 'let x = 1\nawait $`npm test`', description: 'Run the tests' }, min), result('a', 'ok', min),
+      told('Also check the remote.', 1.5 * min), say('All done.\nDetails follow.', 2 * min)])
+    const report = (state: 'running' | 'done') => agentReport({ id: 'x', label: 'x', file: '', mtime: 0, depth: 1, stopped: false, state }, d, nofiles,
+      { writers: new Map(), blind: [] }, new Map(), true)
+    const text = (state: 'running' | 'done') => statusText(report(state), 3 * min)
+    expect(text('running')).toMatch(/\nTimeline:\n {2}Reading the plans\.\n {2}· Run the tests\n {2}parent: Also check the remote\.\n {2}All done\.\nFiles written/)
+    expect(text('done')).toMatch(/\nTimeline:\n {2}Reading the plans\.\n {2}· Run the tests\n {2}parent: Also check the remote\.\nFiles written/)
+    expect(report('done').timeline.map(e => e.kind)).toEqual(['said', 'did', 'told'])
   })
 })
 
@@ -348,7 +368,12 @@ describe('babysitEvents', () => {
     const fails = [call('f1', 'Bash', { command: 'npm test' }, 0), result('f1', 'Exit code 1', min, { isError: true, exit: 1 }),
       call('f2', 'Bash', { command: 'npm test' }, min), result('f2', 'Exit code 1', 2 * min, { isError: true, exit: 1 })]
     expect([...babysitEvents([agent('a', 'running', fails)], 3 * min, true).keys()]).toEqual([])
-    expect([...babysitEvents([agent('a', 'done', fails)], 3 * min, true).keys()]).toEqual(['streak:a:npm test'])
+    expect([...babysitEvents([agent('a', 'done', fails)], 3 * min, true).keys()]).toEqual(['streak:a:f2'])
+    // Keyed to its latest failure and standing while its agent works on, so a follow-up that leaves the same
+    // failures wakes no one again; a new failure is a new streak.
+    expect([...standingStreaks([agent('a', 'running', fails)])]).toEqual(['streak:a:f2'])
+    const again = [...fails, call('f3', 'Bash', { command: 'npm test' }, 3 * min), result('f3', 'Exit code 1', 4 * min, { isError: true, exit: 1 })]
+    expect([...babysitEvents([agent('a', 'done', again)], 5 * min, true).keys()]).toEqual(['streak:a:f3'])
   })
 
   // A project whose suite takes 6 minutes sets its own slow limit; running it doesn't wake.
@@ -526,15 +551,29 @@ describe('plan', () => {
     // Memory opens into what held it at the latest sample, the rest named so the rows add up to what was in use.
     const memory = { at: at(18, 50), usedMb: 20_000, holders: [{ label: 'takeoff: vitest', n: 4, mb: 5000, project: true }, { label: 'Code.exe', n: 12, mb: 3000, project: false }] }
     expect(scheduleChart(p, { points, memory, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } })).toContain('data-expand="memory"')
-    const mem = scheduleChart(p, { points, memory, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } }, { memory: true })
+    const mem = scheduleChart(p, { points, memory, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } }, { expanded: ['memory'] })
     expect(mem).toContain('takeoff: vitest ×4')
     expect(mem).toMatch(/>11\.7 GB<\/span>everything else/)
     // CPU opens the same way, over the latest sample's span; its figure is the span's, so the rows add up to it.
     const cpu = { from: at(18, 49), at: at(18, 50), busy: 0.8, holders: [{ label: 'takeoff: vitest', n: 4, share: 0.3, project: true }, { label: 'MsMpEng.exe', n: 1, share: 0.1, project: false }], rest: 0.15, brief: 0.25 }
-    const cpuHtml = scheduleChart(p, { points, cpu, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } }, { cpu: true })
+    const cpuHtml = scheduleChart(p, { points, cpu, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } }, { expanded: ['cpu'] })
     expect(cpuHtml).toMatch(/>80%<\/span>CPU<span class="icon caret-tri open">/)
     expect(cpuHtml).toMatch(/>30%<\/span>takeoff: vitest ×4/)
     expect(cpuHtml).toMatch(/>25%<\/span>too brief to name/)
+    // A project naming other machines draws each under its name, this one first; a remote's gauges open by its name,
+    // and its down span is hatched, its figure saying so.
+    const remote = { name: 'bench-2', state: 'down' as const, reason: 'ssh: Connection timed out', since: at(18, 45), memTotal: 32 * 2 ** 30, cpu,
+      samples: [{ at: at(18, 30), to: at(18, 40), cpu: 0.95, mem: 0.5 }, { at: at(18, 45), to: at(18, 50), cpu: 0, mem: 0, off: 'down' as const, reason: 'ssh: Connection timed out' }] }
+    const both = scheduleChart(p, { points, cpu, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 }, machines: [remote] }, { expanded: ['cpu:bench-2'] })
+    expect(both.indexOf('>this machine<')).toBeLessThan(both.indexOf('>bench-2<'))
+    expect(both).toMatch(/bench-2<span class="gantt-sec-note"> · down since [^<]+</)
+    expect(both).toContain('data-expand="cpu:bench-2"')
+    expect(both).toMatch(/title="ssh: Connection timed out, since [^"]+">down<\/span>CPU/)
+    expect(both).toContain('class="gantt-load-off"')
+    // Only the remote's CPU was opened: its holders listed once, this machine's not.
+    expect(both.split('takeoff: vitest ×4').length).toBe(2)
+    // With no machine named, Load is drawn as before, with no machine heading.
+    expect(cpuHtml).not.toContain('gantt-machine')
     // The gauges (agents running, CPU, memory) head apart from the runs that start and end.
     expect(html.split('<div class="gantt-sec">Load</div>').length).toBe(2)
     expect(html.split('<div class="gantt-sec">Commands</div>').length).toBe(2)
@@ -631,8 +670,42 @@ describe('plan', () => {
       const now = Date.now()
       writeFileSync(join(home, 'machine.jsonl'), [{ at: now - 600_000, to: now - 590_000, cpu: 0.92, mem: 0.5 }, { at: now - 20_000, to: now - 10_000, cpu: 0.63, mem: 0.75 }]
         .map(s => JSON.stringify(s) + '\n').join(''))
-      expect(machineLine(now)).toMatch(/^Load: CPU 63% now, peak 92% in the last 30 min; memory \d+ of \d+ GB\.$/)
+      expect(machineLine(now)).toMatch(/^Load: CPU 63% now, peak 92% since [^;]+; memory \d+ of \d+ GB\.$/)
+      // Sampled from before the window, the peak covers all of it.
+      appendFileSync(join(home, 'machine.jsonl'), JSON.stringify({ at: now - 30 * 60_000 - 5000, to: now - 30 * 60_000 + 5000, cpu: 0.1, mem: 0.5 }) + '\n')
+      expect(machineLine(now)).toMatch(/peak 92% in the last 30 min;/)
       expect(machineLine(now + 5 * 60_000)).toBe('')
+      // A named machine follows this one on the line, from its own file; down, it says since when and why.
+      mkdirSync(join(home, 'machines'))
+      const rows = (r: object[]) => writeFileSync(join(home, 'machines', 'bench-2.jsonl'), r.map(s => JSON.stringify(s) + '\n').join(''))
+      rows([{ at: now - 30_000, to: now - 20_000, cpu: 0.5, mem: 0.5, memTotalMb: 32768 }, { at: now - 20_000, to: now - 10_000, cpu: 0.87, mem: 0.625, memTotalMb: 32768 }])
+      const names = ['bench-2']
+      expect(loadLine(machineLine(now), now, names)).toMatch(/^Load: CPU 63% now.*GB\. bench-2: CPU 87% now, peak 87% since [^;]+; memory 20 of 32 GB\.$/)
+      expect(loadLine('', now, names)).toMatch(/^Load: bench-2: CPU 87%/)
+      // Babysit: down a full minute wakes; under a minute, nothing.
+      const down = (since: number) => ({ at: now - 10_000, to: now, off: 'down', reason: 'ssh: Connection timed out', since })
+      rows([down(now - 30_000)])
+      expect([...remoteEvents(now, [], names).events]).toEqual([])
+      rows([down(now - 90_000)])
+      expect(loadLine('', now, names)).toMatch(/^Load: bench-2: down since [^()]+? \(ssh: Connection timed out\)\.$/)
+      expect([...remoteEvents(now, [], names).events.values()]).toEqual([expect.stringMatching(/^Machine: bench-2 unreachable since [^()]+? \(ssh: Connection timed out\)\.$/)])
+      // Back up: its return wakes only once a down wake fired; with no mirror writing, the fired key is held.
+      rows([down(now - 90_000), { at: now - 10_000, to: now, cpu: 0.1, mem: 0.5, memTotalMb: 32768 }])
+      expect([...remoteEvents(now, [], names).events]).toEqual([])
+      expect([...remoteEvents(now, ['machine-down:bench-2'], names).events]).toEqual([['machine-up:bench-2', expect.stringMatching(/^Machine: bench-2 answers again \(down [^()]+? to [^()]+?\)\.$/)]])
+      expect(remoteEvents(now + 5 * 60_000, ['machine-down:bench-2'], names).held('machine-down:bench-2')).toBe(true)
+      // A remote idle through the last 10 minutes while this machine averaged 70% or more: a cue on its line, never a wake.
+      const run = (n: number, f: (i: number) => object) => Array.from({ length: n }, (_, i) => ({ at: now - (n - i) * 10_000, to: now - (n - i - 1) * 10_000, ...f(i) }))
+      writeFileSync(join(home, 'machine.jsonl'), run(70, () => ({ cpu: 0.85, mem: 0.5 })).map(s => JSON.stringify(s) + '\n').join(''))
+      rows(run(70, () => ({ cpu: 0.01, mem: 0.1, memTotalMb: 32768 })))
+      expect(loadLine('', now, names)).toMatch(/bench-2: .*; idle since [^;]+ while this machine averaged 85% over the last 10 min\.$/)
+      expect([...remoteEvents(now, [], names).events]).toEqual([])
+      // One busy sample on the remote, or a cooler machine here, and there's no cue.
+      rows(run(70, i => ({ cpu: i === 65 ? 0.4 : 0.01, mem: 0.1, memTotalMb: 32768 })))
+      expect(loadLine('', now, names)).not.toContain('idle since')
+      writeFileSync(join(home, 'machine.jsonl'), run(70, () => ({ cpu: 0.5, mem: 0.5 })).map(s => JSON.stringify(s) + '\n').join(''))
+      rows(run(70, () => ({ cpu: 0.01, mem: 0.1, memTotalMb: 32768 })))
+      expect(loadLine('', now, names)).not.toContain('idle since')
     } finally {
       if (was === undefined) delete process.env.TYPEBULB_SERVERS_DIR
       else process.env.TYPEBULB_SERVERS_DIR = was

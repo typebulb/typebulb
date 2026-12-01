@@ -1,5 +1,5 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { typebulbHome } from '../../../src/servers.js'
 
 /** A JSON-lines file under ~/.typebulb kept to a window of time, shared by every mirror on the machine.
@@ -16,7 +16,7 @@ export function windowFile<T extends { at: number }>(name: string, windowMs: num
     /** The window, rewritten so the file doesn't grow past it. */
     load(now: number): T[] {
       const rows = read(now)
-      try { mkdirSync(typebulbHome(), { recursive: true }); writeFileSync(path(), rows.map(r => JSON.stringify(r) + '\n').join('')) } catch {}
+      try { mkdirSync(dirname(path()), { recursive: true }); writeFileSync(path(), rows.map(r => JSON.stringify(r) + '\n').join('')) } catch {}
       return rows
     },
     append(rows: T[]) { if (rows.length) try { appendFileSync(path(), rows.map(r => JSON.stringify(r) + '\n').join('')) } catch {} },

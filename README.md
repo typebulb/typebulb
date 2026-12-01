@@ -311,6 +311,7 @@ Post your plan as a `mermaid` `gantt` in a reply and the mirror's schedule draws
 - **The latest gantt is the plan:** a bar's title is its agent's description or the words that open it (punctuation aside; a task spawned again keeps its title), so the agent's real start, state and end replace the plan's; tag your own bars `active`, then `done`.
 - **Follow each landing bar with its put-back bar**, and price what bars cost your context with `%% cost 20k` (every bar) or `%% cost v 5k, cl 80k` (by id).
 - **Babysit wakes you on one fact:** `plan stale` (a running agent no bar names); a bar `ready, not started` is a line in `typebulb status`. Re-post when the plan's shape changes, never for drift: `typebulb status` prints it, and whether the plan fits is yours to judge.
+- **Work on other machines:** name their SSH aliases in `.env.local` (`TB_MACHINES=bench-2`) and each one's load is drawn under this machine's and stated by `typebulb status`, which also flags one sitting idle while this machine works hard; babysit wakes you once one stops answering for a minute, and again when it answers. Restart the mirror after changing it.
 
 ## Sizing
 

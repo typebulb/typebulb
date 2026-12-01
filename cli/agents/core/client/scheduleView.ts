@@ -14,14 +14,14 @@ type Source = { onChange: () => void; openChild: (id: string) => void }
 const hash = (s: string) => { let h = 5381; for (let i = 0; i < s.length; i++) h = (h * 33 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36) }
 const LEGEND: [string, string][] = [['gantt-bar v-done', 'done'], ['gantt-bar v-run', 'running'], ['gantt-bar v-wait', 'waiting'], 
   ['gantt-ghost', 'where it was planned'], ['gantt-box', 'time box ends'], ['gantt-width', 'agents running'], ['gantt-width idle', 'none running'],
-  ['gantt-load', 'CPU, memory: yellow past 70%, red past 90%']]
+  ['gantt-load', 'CPU, memory: yellow past 70%, red past 90%'], ['gantt-load-off', 'machine down']]
 
 export class ScheduleView extends Component {
   open = false
   #data: ScheduleFacts | null = null
   // The commands and processes that finished a while ago, folded until asked for.
   #earlier = false
-  // The gauges opened into what holds them (`memory`, `cpu`).
+  // The gauges opened into what holds them (`memory`, `cpu`; `cpu:<name>` for a remote machine).
   #expanded = new Set<string>()
   #error = ''
   #fetching = false
@@ -64,8 +64,8 @@ export class ScheduleView extends Component {
     const p = this.projection()
     if (!p) return shell(div({ class: 'cs-header' }, div({ class: 'cs-title' }, 'Schedule')),
       div({ class: 'child-status-note' }, 'No plan in this session yet. The orchestrator posts one as a mermaid gantt in a reply, and it lands here.'))
-    const html = scheduleChart(p, { activity: d.activity, points: d.context.points, machine: d.machine, memory: d.memory, cpu: d.cpu },
-      { earlier: this.#earlier, memory: this.#expanded.has('memory'), cpu: this.#expanded.has('cpu') })
+    const html = scheduleChart(p, { activity: d.activity, points: d.context.points, machine: d.machine, memory: d.memory, cpu: d.cpu, machines: d.machines },
+      { earlier: this.#earlier, expanded: [...this.#expanded] })
     const wakes = [...scheduleEvents(p).values()].map(t => t.replace(/^Schedule: /, ''))
     return shell(
       div({ class: 'cs-header' },

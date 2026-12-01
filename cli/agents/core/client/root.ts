@@ -81,7 +81,6 @@ export class Root extends Component implements IRoot {
       id: () => this.childrenPill.viewing?.id,
       onChange: () => this.update(),
       reveal: id => { this.messageList.revealTool(id); this.update() },
-      toTail: () => this.messageList.stickToBottomNextRender(),
     })
     this.boardPill.board.bind({
       onChange: () => this.update(),
@@ -133,6 +132,7 @@ export class Root extends Component implements IRoot {
   // offer a way into the child a tool row spawned without importing the pill (TB-Agent-Children.md).
   get children(): ChildRow[] { return this.childrenPill.children }
   openChild(id: string) { void this.childrenPill.openChild(id) }
+  childPage() { return this.childrenPill.viewing ? this.childrenPill.status : null }
   get threads(): TagThread[] { return this.boardPill.threads }
   askRow(t: TagThread) { return this.boardPill.asks.view(t) }
   // One view over the transcript at a time: whatever opens (a view, a child) leaves the others.
@@ -268,7 +268,6 @@ export class Root extends Component implements IRoot {
         this.diffPill.viewing ? this.diffPill.docView()
           : this.boardPill.viewing ? this.boardPill.board.view()
           : this.schedulePill.viewing ? this.schedulePill.schedule.view()
-          : this.childrenPill.viewing && this.childrenPill.status.open ? this.childrenPill.status.view()
           : this.messageList.view(),
         this.#cwdHint(),
         // Agent-supplied overlay banners (Claude's switcher watchdog: red/amber/null). Empty for Pi.
