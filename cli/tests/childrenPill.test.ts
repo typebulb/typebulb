@@ -543,11 +543,17 @@ describe('plan', () => {
     const html = scheduleChart(p, { points, activity,
       machine: { samples: [{ at: at(17, 0), to: at(17, 10), cpu: 0.9, mem: 0.25 }, { at: at(17, 10), to: at(17, 20), cpu: 0.3, mem: 0.5 }], memTotal: 64 * 2 ** 30 } })
     expect(html).toContain('data-tip="orchestrator: 2 commands, ')
-    // An agent quiet for half an hour folds into one line, drawn when asked for.
+    // A finished agent folds into one line, drawn when asked for; the running ones come first, newest first.
     expect(html).not.toContain('data-agent="k9"')
-    expect(html).toMatch(/caret-tri"><svg[^]*?<\/span>1 quiet for 30 min/)
+    expect(html).toMatch(/caret-tri"><svg[^]*?<\/span>1 finished/)
     const opened = scheduleChart(p, { points, activity }, { earlier: true })
     expect(opened).toContain('data-agent="k9"')
+    const ranked = scheduleChart(p, { points, activity: activityOf([...runs,
+      { id: 'e', label: 'tsc', who: 'grid rekey', agent: 'a2', at: at(18, 44), end: at(18, 45), state: 'passed' as const },
+      { id: 'f', label: 'lint', who: 'stray work', agent: 'a3', at: at(18, 45), end: at(18, 46), state: 'passed' as const }], at(18, 50)) })
+    const order = ['title="orchestrator"', 'data-agent="a3"', 'data-agent="a2"', '1 finished'].map(s => ranked.lastIndexOf(s))
+    expect(order).not.toContain(-1)
+    expect(order).toEqual([...order].sort((x, y) => x - y))
     // Memory opens into what held it at the latest sample, the rest named so the rows add up to what was in use.
     const memory = { at: at(18, 50), usedMb: 20_000, holders: [{ label: 'takeoff: vitest', n: 4, mb: 5000, project: true }, { label: 'Code.exe', n: 12, mb: 3000, project: false }] }
     expect(scheduleChart(p, { points, memory, machine: { samples: [{ at: at(18, 40), to: at(18, 50), cpu: 0.5, mem: 0.6 }], memTotal: 32 * 2 ** 30 } })).toContain('data-expand="memory"')

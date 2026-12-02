@@ -10,7 +10,6 @@ import { barWord, current, widthSteps, type Activity, type AgentFact, type CpuFa
 const MIN = 60_000
 const STEPS = [5, 10, 15, 30, 60, 120, 180, 240, 360, 720, 1440].map(m => m * MIN)
 // An agent with no command this long folds away.
-const RECENT_MS = 30 * 60_000
 // Gauges of the session and machine, then the runs that start and end.
 const LOAD = 'Load'
 const COMMANDS = 'Commands'
@@ -35,12 +34,12 @@ const todoLine = (a: AgentFact | undefined) => a?.todos ? `todos ${a.todos.done}
 /** What the chart lays under the plan: `points` are the orchestrator's measured context, for the axis's
  *  token row. */
 export interface ChartFacts { activity?: Activity[]; points?: { at: number; tokens: number }[]; machine?: MachineFacts; memory?: MemoryFacts; cpu?: CpuFacts; machines?: RemoteFacts[] }
-/** What the reader opened: the commands that finished a while ago, and the gauges listing what holds them
+/** What the reader opened: the finished agents' commands, and the gauges listing what holds them
  *  (`cpu`, `memory` for this machine, `cpu:<name>` for a remote one). */
 export interface ChartOpen { earlier?: boolean; expanded?: string[] }
 
 /** The projected plan and what runs under it as one chart; '' for a plan with no bars. `open`: what the reader
- *  unfolded (the commands that finished over RECENT_MS ago; a gauge's list of what holds it). */
+ *  unfolded (the finished agents' commands; a gauge's list of what holds it). */
 export function scheduleChart(p: Projection, { activity = [], points = [], machine, memory, cpu, machines }: ChartFacts = {}, open: ChartOpen = {}): string {
   const rows: Row[] = p.bars.map(b => {
     const moved = !b.milestone && (Math.abs(b.pStart - b.start) > MIN || Math.abs(b.pEnd - b.end) > MIN)
@@ -168,16 +167,19 @@ function chart({ rows, activity, agents, now, context, eta, machine, memory, cpu
     const rows = gaugesOf(m, m.memory, m.cpu, m.name, off)
     return head + (idle ? `<div class="gantt-idle">${rows}</div>` : rows)
   }).join('') : local)
-  const fold = (n: number) => n ? `<div class="gantt-row gantt-fold" data-fold><div class="gantt-label">${caretHtml(!!open.earlier)}${n} quiet for ${RECENT_MS / 60_000} min</div><div class="gantt-track"></div></div>` : ''
-  // Each agent's commands as its busy stretches, the orchestrator first; agents quiet for RECENT_MS fold under one line.
+  const fold = (n: number) => n ? `<div class="gantt-row gantt-fold" data-fold><div class="gantt-label">${caretHtml(!!open.earlier)}${n} finished</div><div class="gantt-track"></div></div>` : ''
+  // Each agent's commands as its busy stretches: the orchestrator, then the agents running or holding a command open,
+  // newest run first; the finished fold under one line below them, newest first too.
   const actRow = (a: Activity) => `<div class="gantt-row${a.agent ? ' has-agent' : ''}"${a.agent ? ` data-agent="${esc(a.agent)}"` : ''}><div class="gantt-label" title="${esc(a.who)}">${esc(a.who)}</div><div class="gantt-track">`
     + a.spans.filter(s => s.end >= lo).map(s => `<div class="gantt-bar ${s.open ? 'v-run' : 'v-done'}" style="left:${pct(Math.max(s.at, lo))};width:${width(Math.max(s.at, lo), s.end)}"`
       + ` data-tip="${esc(`${a.who}: ${s.n} command${s.n === 1 ? '' : 's'}, ${span(s.at, s.end)}${s.open ? ', running' : ''}\nlatest: ${s.last}`)}"></div>`
       ).join('') + '</div></div>'
-  const acts = activity.filter(a => a.spans.some(s => s.end >= lo)).sort((x, y) => Number(!!x.agent) - Number(!!y.agent))
-  const busy = (a: Activity) => a.spans.some(s => s.open || s.end >= now - RECENT_MS)
-  const quiet = acts.filter(a => !busy(a))
-  const commands = acts.length ? head(COMMANDS) + fold(quiet.length) + (open.earlier ? quiet.map(actRow).join('') : '') + acts.filter(busy).map(actRow).join('') : ''
+  const factOf = new Map(agents.map(a => [a.id, a]))
+  const startOf = (a: Activity) => factOf.get(a.agent ?? '')?.started ?? a.spans[0]!.at
+  const acts = activity.filter(a => a.spans.some(s => s.end >= lo)).sort((x, y) => Number(!!x.agent) - Number(!!y.agent) || startOf(y) - startOf(x))
+  const running = (a: Activity) => !a.agent || a.spans.some(s => s.open) || ['running', 'failing'].includes(factOf.get(a.agent)?.state ?? '')
+  const finished = acts.filter(a => !running(a))
+  const commands = acts.length ? head(COMMANDS) + acts.filter(running).map(actRow).join('') + fold(finished.length) + (open.earlier ? finished.map(actRow).join('') : '') : ''
   const planned = rowsHtml(rows)
   const body = planned + (gauges && head(LOAD) + gauges) + commands
   return `<div class="gantt"><div class="gantt-head"><div class="gantt-axis-names"><span>time</span><span>context</span></div>`
