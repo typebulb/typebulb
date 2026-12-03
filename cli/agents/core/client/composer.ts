@@ -1,14 +1,7 @@
 import { Component, div, span, button, inputText, inputTextArea, type HValues } from 'domeleon'
 import { icon } from './icons.js'
 import type { ComposerDialogRequest, ComposerPoll, ComposerQueue, ComposerRecipe, ComposerStatus, DialogResponse, IRoot, RecipeCtx } from './types.js'
-
-// Ranked substring filter shared by the '/' palette, @-picker, and select dialog: keep items whose
-// rank ≥ 0, ascending; lower rank sorts first, -1 = no match.
-function rankFilter<T>(items: T[], rank: (item: T) => number, limit?: number): T[] {
-  const ranked = items.map(item => ({ item, rank: rank(item) })).filter(x => x.rank >= 0)
-  ranked.sort((a, b) => a.rank - b.rank)
-  return (limit ? ranked.slice(0, limit) : ranked).map(x => x.item)
-}
+import { rankFilter, pathRank } from '../fileMatch.js'
 
 // The mirror's prompt panel (TB-Agent-Composer.md + -Toolkit.md). Neutral chrome, rendered only when
 // the harness's adapter implements createDriver (pi's client passes one, Claude's passes none).
@@ -367,18 +360,11 @@ export class Composer extends Component {
 
   // ── the @-file-mention picker ──
 
-  // Substring match on the path, case-insensitive; rank basename matches first.
   // Empty query (just '@' typed) shows the most recently touched files.
   filteredFiles(): string[] {
     if (this.atQuery === null) return []
-    const q = this.atQuery.toLowerCase()
-    if (!q) return this.files.slice(0, 10)
-    return rankFilter(this.files, f => {
-      const pathIdx = f.toLowerCase().indexOf(q)
-      if (pathIdx === -1) return -1
-      const baseIdx = f.slice(f.lastIndexOf('/') + 1).toLowerCase().indexOf(q)
-      return baseIdx === -1 ? 1000 + pathIdx : baseIdx
-    }, 10)
+    if (!this.atQuery) return this.files.slice(0, 10)
+    return rankFilter(this.files, pathRank(this.atQuery), 10)
   }
 
   // Called on keyup/click (after the value/caret commit — onInput belongs to domeleon's binding).

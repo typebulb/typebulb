@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { fileURLToPath } from 'url'
-import { openFile } from '../agents/claude/server.js'
-import { citationTarget } from '../agents/core/client/markdown.js'
+import { openFile, findFiles, knownFiles } from '../agents/claude/server.js'
+import { citationTarget, mdRenderToHtml, mdUserRenderToHtml } from '../agents/core/client/markdown.js'
+import { fuzzyFileName } from '../agents/core/client/fileLinks.js'
+import { namedFiles } from '../agents/core/fileMatch.js'
 
 /**
  * The mirror's openFile RPC routes a clicked file-citation path to the editor. That path is
@@ -62,5 +64,42 @@ describe('citationTarget — the href spellings that open a file', () => {
 
   it('percent-decodes the path, as the href carries it encoded', () => {
     expect(citationTarget('docs/my%20plan.md#L3')).toEqual({ path: 'docs/my plan.md', line: 3 })
+  })
+})
+
+/**
+ * A file named without its folder. The linkifier reads `readme.md` as a domain (.md is a country
+ * code), so the click asks the project which file the name means before it goes anywhere.
+ */
+describe('named file — a name without its folder resolves against the project', () => {
+  const files = ['README.md', 'runtime/README.md', 'runtime/cli/src/servers.ts', 'docs/unreadme.md']
+
+  it('matches a basename or a path suffix on a folder boundary, in any case and either slash', () => {
+    expect(namedFiles(files, 'readme.md')).toEqual(['README.md', 'runtime/README.md'])
+    expect(namedFiles(files, 'runtime/readme.md')).toEqual(['runtime/README.md'])
+    expect(namedFiles(files, 'src\\servers.ts')).toEqual(['runtime/cli/src/servers.ts'])
+    expect(namedFiles(files, 'rvers.ts')).toEqual([])
+  })
+
+  it('knows a linkified bare name from a link the writer gave a scheme', () => {
+    const href = (html: string) => /href="([^"]*)"/.exec(html)?.[1] ?? ''
+    expect(fuzzyFileName('README.md', href(mdRenderToHtml('see README.md')))).toBe('README.md')
+    expect(fuzzyFileName('readme.md:12', href(mdRenderToHtml('see readme.md:12')))).toBe('readme.md:12')
+    expect(fuzzyFileName('http://readme.md', href(mdRenderToHtml('see http://readme.md')))).toBeUndefined()
+    expect(fuzzyFileName('readme.md', href(mdRenderToHtml('see https://readme.md')))).toBeUndefined()
+  })
+
+  it('ends an @mention before the sentence punctuation after it', () => {
+    const html = mdUserRenderToHtml('Read @README.md. Then @docs/Baton.md: go')
+    expect(html).toContain('<a href="README.md"')
+    expect(html).toContain('@README.md</a>.')
+    expect(html).toContain('@docs/Baton.md</a>:')
+  })
+
+  it('finds this file by its bare name, and by a path git ignores', async () => {
+    expect(await findFiles('openFile.test.ts')).toEqual(['cli/tests/openFile.test.ts'])
+    expect(await knownFiles(['openFile.test.ts', 'no-such-file.zz', 'package.json'])).toEqual(['openFile.test.ts', 'package.json'])
+    expect(await findFiles('node_modules/vitest/package.json')).toEqual(['node_modules/vitest/package.json'])
+    expect(await findFiles('fileMatch', true)).toContain('cli/agents/core/fileMatch.ts')
   })
 })

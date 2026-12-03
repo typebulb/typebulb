@@ -1,6 +1,6 @@
 import { existsSync, openSync, readSync, closeSync, statSync, readdirSync, watchFile, unwatchFile, mkdirSync, writeFileSync, readFileSync, unlinkSync, rmSync } from 'fs'
 import { stat } from 'fs/promises'
-import { dirname, join, resolve } from 'path'
+import { dirname, isAbsolute, join, resolve } from 'path'
 import { errorMessage, projectCwd } from './context.js'
 import { InlineStatusDedup } from './inlineStatusLog.js'
 import { git, repoRoot } from './git.js'
@@ -19,6 +19,7 @@ import { cpuFacts, heldProcesses, memoryFacts, watchProjectProcesses } from './p
 import { answerLine, type Answer, type AnswerChoice } from '../tags.js'
 import type { AgentAdapter, AgentDriver } from './adapter.js'
 import { orderByDescending } from '../order.js'
+import { rankFilter, pathRank, namedFiles, nameIndex } from '../fileMatch.js'
 import type { ChildRow, ChildTranscript, ComposerPoll, Event, SessionFile, SessionRow, Thread, TokenCounts } from '../events.js'
 import { childName } from '../events.js'
 
@@ -791,18 +792,52 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
     return { ok: true }
   }
 
-  // Project file list for the composer's @-mention picker, mtime-descending so the files just
-  // touched float to the top. Fast path: git ls-files, tracked + untracked (--others, so files the
+  // The project's files. Fast path: git ls-files, tracked + untracked (--others, so files the
   // agent just created appear), gitignore respected (--exclude-standard). A non-git cwd falls back
   // to the adapter's own walker (pi: fd — the same binary its picker spawns); [] when that's absent.
-  async function composerFiles(): Promise<string[]> {
-    if (!adapter.createDriver) return []
+  async function projectFiles(): Promise<string[]> {
     const gitOut = await git(['ls-files', '--cached', '--others', '--exclude-standard'], state.cwd).catch(() => null)
-    const files = gitOut !== null ? gitOut.split('\n').filter(Boolean) : (await adapter.walkFiles?.(state.cwd)) ?? []
+    return gitOut !== null ? gitOut.split('\n').filter(Boolean) : (await adapter.walkFiles?.(state.cwd)) ?? []
+  }
+
+  // Mtime-descending, so the files just touched float to the top.
+  async function newestFirst(files: string[]): Promise<string[]> {
     const withMtime = await Promise.all(files.map(async f => {
       try { return { f, m: (await stat(join(state.cwd, f))).mtimeMs } } catch { return { f, m: 0 } }
     }))
     return withMtime.sort((a, b) => b.m - a.m).map(x => x.f)
+  }
+
+  // Project file list for the composer's @-mention picker.
+  async function composerFiles(): Promise<string[]> {
+    if (!adapter.createDriver) return []
+    return newestFirst(await projectFiles())
+  }
+
+  // A name that is itself a relative path to a file: reaches the gitignored files the list leaves out.
+  function isFileHere(name: string): boolean {
+    if (!name || isAbsolute(name)) return false
+    try { return statSync(join(state.cwd, name)).isFile() } catch { return false }
+  }
+
+  // The files a name in a reply can mean (TB-Agent-Mirror.md, the named-file link), newest first.
+  // `search` is the link menu's filter: a ranked substring match over the whole project instead.
+  async function findFiles(name: string, search = false): Promise<string[]> {
+    const q = String(name ?? '').trim()
+    const files = await projectFiles()
+    if (search) return rankFilter(files, pathRank(q), 20)
+    const here = isFileHere(q)
+    if (here && /[\\/]/.test(q)) return [q.replace(/\\/g, '/')]
+    const hits = namedFiles(files, q)
+    if (here && !hits.length) hits.push(q)
+    return (await newestFirst(hits)).slice(0, 20)
+  }
+
+  // Which of these names findFiles resolves: the ones the client draws as links.
+  async function knownFiles(names: string[]): Promise<string[]> {
+    if (!Array.isArray(names)) return []
+    const known = nameIndex(await projectFiles())
+    return names.slice(0, 2000).filter(n => typeof n === 'string' && (known(n) || isFileHere(n)))
   }
 
   // The serve.ts shutdown reap (same shape as the Claude switcher's shutdownSwitcher): every owned
@@ -1054,5 +1089,5 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
   sweepStaleLocks(state.cwd)
   refreshActive()
 
-  return { info, poll, logInlineStatus, listSessions, searchSessions, attach, listChildren, openChild, closeChild, composerSend, composerStop, composerNew, composerFiles, composerUiRespond, composerRpc, composerPaste, composerPasteRead, summarizeTurn, childStatus, board, answerAsk, schedule, shutdownComposer }
+  return { info, poll, logInlineStatus, listSessions, searchSessions, attach, listChildren, openChild, closeChild, composerSend, composerStop, composerNew, composerFiles, findFiles, knownFiles, composerUiRespond, composerRpc, composerPaste, composerPasteRead, summarizeTurn, childStatus, board, answerAsk, schedule, shutdownComposer }
 }

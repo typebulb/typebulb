@@ -16,6 +16,7 @@ import { tryParseBulb, findUnfencedBulbs } from '../../../src/render.js'
 import { datedGantt } from '../plan.js'
 import type { Msg } from './types.js'
 import { svgFor } from './icons.js'
+import { fuzzyFileName, openNamedFile, openCitedFile, markFileRefs } from './fileLinks.js'
 
 // `html: true` lets the agent's natural semantic HTML through the parser — today only <details>/<summary>
 // (collapsible answers, spoilers, folded logs). It is safe only because BOTH raw-HTML render rules
@@ -479,17 +480,26 @@ function onMarkdownClick(e: Event) {
     return
   }
   const anchor = (e.target as Element | null)?.closest('a')
-  if (!anchor) return
-  const target = citationTarget(anchor.getAttribute('href') ?? '')
-  if (!target) return
+  const href = anchor?.getAttribute('href') ?? ''
+  const target = citationTarget(href)
+  if (target) {
+    e.preventDefault()
+    void openCitedFile(anchor!, target)
+    return
+  }
+  // A file named without its folder (fileLinks.ts): a bare name linkify took for a domain, or a marked code span.
+  const ref = anchor ?? (e.target as Element | null)?.closest('code.file-ref')
+  const name = anchor ? fuzzyFileName(anchor.textContent ?? '', href) : ref?.textContent
+  const named = name ? citationTarget(name) : undefined
+  if (!ref || !named) return
   e.preventDefault()
-  tb.server.openFile(target.path, target.line)
+  void openNamedFile(ref, named, anchor ? href : undefined)
 }
 
 // The bare markdown→HTML passes, before the DOM post-passes in mountMarkdown. Exposed for unit tests
 // (no DOM needed, so they run under vitest's node env) — assert the rendered HTML of a snippet.
 export const mdRenderToHtml = (text: string) => md.render(text)
-export const mdUserRenderToHtml = (text: string) => mdUser.render(text)
+export const mdUserRenderToHtml = (text: string) => renderUser(text)
 
 // Mount rendered markdown into the element via innerHTML. The render thunk runs inside the try, so a
 // parser throw degrades to the raw text. The click handler is bound natively here, not via
@@ -500,6 +510,7 @@ const mountMarkdown = (render: () => string, fallback: string) => (el: Element) 
     el.innerHTML = render()
     fitSvgEmbeds(el)
     fitTableEmbeds(el)
+    markFileRefs(el)
   } catch {
     ;(el as HTMLElement).textContent = fallback
   }
@@ -518,15 +529,20 @@ const AT_MENTION = /(?<=^|\s)@[\w./\\:-]+/g
 // onMarkdownClick). A bare word matching X's handle grammar ([A-Za-z0-9_], ≤15) goes
 // to x.com — for this tool's users a plain @name is far more often a handle than an
 // extensionless filename. The ://-bearing x.com link falls through to the new-tab rule.
-const atMentionLink = (m: string): string => {
+const atMentionLink = (match: string): string => {
+  // Sentence punctuation after a mention is not part of it (`Read @README.md.`).
+  const tail = /[.:]+$/.exec(match)?.[0] ?? ''
+  const m = match.slice(0, match.length - tail.length)
   const body = m.slice(1)
-  if (/^[A-Za-z0-9_]{1,15}$/.test(body)) return `[${m}](https://x.com/${body})`
+  if (!body) return match
+  if (/^[A-Za-z0-9_]{1,15}$/.test(body)) return `[${m}](https://x.com/${body})${tail}`
   // A Windows path's `\` mangles in a markdown link destination — markdown-it percent-encodes each one
   // to %5C and treats `\.`/`\(` as escapes that drop the separator, yielding a broken file:/// URL
   // (file:///C:/%5C…, ERR_FAILED). Forward slashes carry the same path unambiguously and Windows opens
   // them fine; the visible link text (`${m}`) keeps the original backslashes.
-  return `[${m}](${body.replace(/\\/g, '/')})`
+  return `[${m}](${body.replace(/\\/g, '/')})${tail}`
 }
+const renderUser = (text: string) => mdUser.render(text.replace(AT_MENTION, atMentionLink))
 
 // The user-turn parser. Assistant turns are authored markup; user turns are verbatim keystrokes — so
 // this instance starts from markdown-it's zero preset and enables ONLY constructs whose delimiters
@@ -555,7 +571,7 @@ mdUser.renderer.rules.fence = (tokens, idx, opts, env, self) =>
 export const userMarkdown = (msg: Msg) => {
   const segs = msg.segments ?? [msg.text]
   return mountMarkdown(
-    () => segs.map(s => mdUser.render(s.replace(AT_MENTION, atMentionLink))).join('<hr>'),
+    () => segs.map(renderUser).join('<hr>'),
     msg.text)
 }
 

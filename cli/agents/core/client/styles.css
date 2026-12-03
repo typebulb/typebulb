@@ -607,6 +607,18 @@ body.tips-off [data-tip]::after { display: none; }
 .dlg-label { font-size: .78rem; color: var(--muted); padding: .1rem .25rem .3rem; }
 .dlg-catcher { position: fixed; inset: 0; z-index: 9; }
 .at-empty { padding: .6rem; color: var(--muted); font-size: .85rem; text-align: center; }
+/* The named-file link's menu (fileLinks.ts): the popup's rows and filter, fixed at the clicked name.
+   .above flips the filter to the bottom, so it stays at the edge nearest the name. */
+.file-menu {
+  position: fixed; z-index: 60;
+  display: flex; flex-direction: column; gap: .3rem;
+  width: min(34rem, calc(100vw - 1rem));
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .35); padding: .25rem;
+}
+.file-menu.above { flex-direction: column-reverse; }
+.file-menu .dlg-opts { border: none; padding: 0; max-height: min(16rem, 40vh); }
+.file-menu .dlg-filter { margin-top: 0; }
 /* The driver's in-flight assistant message — visibly provisional next to landed bubbles; the
    durable row replaces it when the entry hits the transcript. */
 .bubble.draft { opacity: .9; }
@@ -1427,7 +1439,9 @@ a.agent-name:hover { text-decoration: underline; }
 .md a { color: var(--accent); text-decoration: none; }
 .md a:hover { text-decoration: underline; }
 /* A backticked path that opens in the editor: its code text in the link colour, so it reads as one. */
-.md a code { color: var(--accent); }
+.md a code, .md code.file-ref { color: var(--accent); }
+.md code.file-ref { cursor: pointer; }
+.md code.file-ref:hover { text-decoration: underline; }
 .md :first-child { margin-top: 0; }
 .md :last-child { margin-bottom: 0; }
 .md p { margin: .5rem 0; }
