@@ -17,6 +17,7 @@ const LIST_TICKS = 3
 const LOAD_MS = 10_000       // a sample's span, as machine.ts samples
 const WINDOW_MS = 12 * 60 * 60_000
 const SILENT_MS = 60_000     // a session with no line this long is dead
+const GRACE_MS = 2000        // after ssh exits, how long a leftover holder of its pipes may keep them
 const BACKOFF_MS = [10_000, 20_000, 40_000, 80_000, 120_000]
 const LIFE_S = 3600          // the remote's loop ends after an hour, so an orphaned one can't outlive it
 const DOWN_WAKE_MS = 60_000
@@ -83,6 +84,12 @@ const SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'Serve
 // ssh's and PowerShell's noise, never a reason: OpenSSH's warning banners, a progress record.
 const noise = (l: string) => !l.trim() || l.startsWith('**') || /^warning:/i.test(l) || l.startsWith('#< CLIXML') || l.startsWith('<Objs')
 
+// A session's whole tree: ssh runs a ProxyJump hop as its own child, which a kill of ssh alone leaves running on Windows.
+const endTree = (child: ChildProcess) => {
+  if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill())
+  else child.kill()
+}
+
 /** One remote machine: its standing session, its state, and what it has read. */
 class Remote {
   state: RemoteFacts['state'] = 'unknown'
@@ -112,7 +119,11 @@ class Remote {
     // The watchdog: a silent session is ended, and a machine off is written every LOAD_MS, so readers tell off from unwatched.
     setInterval(() => {
       const now = Date.now()
-      if (this.#child && now - Math.max(this.#lastLine, this.#opened) > SILENT_MS) this.#child.kill()
+      if (this.#child && now - Math.max(this.#lastLine, this.#opened) > SILENT_MS) {
+        if (this.state === 'up') this.#off('down', 'no reading for a minute')
+        endTree(this.#child)
+        this.#child = undefined
+      }
       if (this.state !== 'up' && this.#wrote) this.#add({ at: this.#wrote, to: now, off: this.state === 'down' ? 'down' : 'unknown', reason: this.reason, since: this.since })
     }, LOAD_MS).unref()
     process.on('exit', () => this.#child?.kill())
@@ -144,6 +155,8 @@ class Remote {
     createInterface({ input: child.stdout! }).on('line', l => { if (this.#line(l)) got = true })
     createInterface({ input: child.stderr! }).on('line', l => { if (!noise(l)) err.push(l.trim()); if (err.length > 20) err.shift() })
     child.on('error', e => { this.#off('unknown', `ssh could not start: ${e.message}`) })
+    // 'close' waits on every holder of the pipes, so a hop stuck on a stalled link would hold it off for hours.
+    child.on('exit', () => setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy() }, GRACE_MS).unref())
     child.on('close', code => {
       if (this.#child === child) this.#child = undefined
       const said = err.at(-1)

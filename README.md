@@ -299,7 +299,7 @@ A `**server.ts**` block with no `**code.tsx**` is a headless bulb — no UI, no 
 
 Tag a question in your reply and the mirror's board lists it, answerable with a click there or under the reply that asked.
 
-- **Open a paragraph or list item with the tag:** `**Ask [<id>]:** <question> *Recommend:* <your pick>`. The recommendation is what the *Accept* button accepts, so keep it to the pick and put the reasoning around it. A tag in a code fence or a `>` quote is an example, not an ask.
+- **Open a paragraph or list item with the tag:** `**Ask [<id>]:** <question> *Recommend:* <your pick>`. The recommendation is what the *Accept* button accepts, so keep it to the pick and put the reasoning in the paragraphs before the tag: the board's card shows them, back to the reply's previous ask. A tag in a code fence or a `>` quote is an example, not an ask.
 - **The answer wakes you through babysit** as `[answer <id> v<N>] …` (on another harness, arm `typebulb wait agent --match "[answer "`). Act on it, then close it in your next reply with `**Decided [<id>]:** …`, or `**Todo [<id>]:** …` if the user parked it.
 - **An id's latest tag is its state.** `Done` and `Finding` are the other labels; ids are lowercase letters, digits and hyphens.
 - **A sub-agent's brief feeds its row:** the board shows its first line, and a line `**Time box:** 20m` has babysit wake you once it runs past; a follow-up restarts the box only with a line of its own.

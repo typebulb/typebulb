@@ -883,7 +883,9 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
     if (!state.sessionId || !sessionFile) return { threads: [], agents: [], others: [] }
     const kids = adapter.listChildren?.(state.cwd, state.sessionId) ?? []
     const { threads, briefs } = sessionThreads(adapter, state.cwd, state.sessionId, sessionFile, kids)
-    if (!full) return { threads, agents: [], others: [] }
+    // Only the board's cards show an ask's context, so the pill's tick goes without it.
+    const bare = <T extends { context?: string } | undefined>(g: T): T => g?.context ? { ...g, context: undefined } : g
+    if (!full) return { threads: threads.map(t => ({ ...t, ask: bare(t.ask), latest: bare(t.latest) })), agents: [], others: [] }
     const s = attached(kids)
     const moving = new Set(s.children.filter(c => c.state === 'running' || c.failing && c.state !== 'stopped').map(c => c.id))
     const { reports } = moving.size ? await sessionStatus(adapter, state.cwd, s, moving) : { reports: [] }

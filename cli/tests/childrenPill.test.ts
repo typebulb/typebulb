@@ -433,6 +433,9 @@ describe('tags', () => {
     expect(tags.map(t => `${t.kind}:${t.id}`)).toEqual(['Ask:p79-target', 'Todo:docs', 'Finding:slow-io'])
     expect(tags[0]).toMatchObject({ question: 'what should "fast enough" be\nfor page 79?', recommend: '15 s, never a failure.' })
     expect(tags[2]!.text).toBe('the walk is the cost')
+    // The board's card shows the prose before an ask, back to the reply's previous ask.
+    expect(tags[0]!.context).toBe('Some reasoning first.')
+    expect(tagsIn('**Ask [x]:** x?\n\nWhy y.\n\n**Ask [y]:** y?').map(t => t.context)).toEqual([undefined, 'Why y.'])
     // The mirror cuts the reply after the ask's paragraph, to put its answer row under it.
     expect(splitAtAsks(text).map(p => p.ask?.id ?? p.md.split('\n')[1])).toEqual(['p79-target', '- **Todo [docs]:** write it up'])
   })
@@ -446,6 +449,8 @@ describe('tags', () => {
     ])
     const byId = new Map(threadsOf(tags, { b: { version: 1, choice: 'note', note: 'hm', at: 7 }, c: { version: 1, choice: 'accept', at: 5 } }).map(t => [t.id, t]))
     expect(byId.get('a')).toMatchObject({ state: 'open', version: 1 })
+    // A restated ask keeps the context it was first asked with.
+    expect(threadsOf(tagsOf([say('Because.\n\n**Ask [r]:** r?', 1), say('Still open:\n\n**Ask [r]:** r?', 2)]))[0]!.ask!.context).toBe('Because.')
     // An answer to the first wording does not answer the second.
     expect(byId.get('b')).toMatchObject({ state: 'open', version: 2 })
     // A closed thread keeps the answer, so the transcript can show how the owner answered.

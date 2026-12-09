@@ -13,6 +13,7 @@ export interface Tag {
   kind: TagKind; id: string
   text: string                         // the paragraph after the label, as markdown
   question?: string; recommend?: string // an Ask, split at `*Recommend:*`
+  context?: string                     // an Ask's prose before it in its reply, back to the previous ask
   at?: number
   turn: number
   from?: string                        // the child that wrote it; absent for the session's own
@@ -57,7 +58,9 @@ export function splitAtAsks(text: string): { md: string; ask?: AskPart }[] {
 // Each tag with the lines its paragraph spans: from `start`, stopping before `end`.
 function scan(text: string): { tag: ReplyTag; start: number; end: number }[] {
   const out: { tag: ReplyTag; start: number; end: number }[] = []
+  const lines = text.split('\n')
   let fence = ''
+  let asked = 0
   let cur: { kind: TagKind; id: string; lines: string[]; start: number } | undefined
   const flush = (end: number) => {
     if (!cur) return
@@ -67,11 +70,13 @@ function scan(text: string): { tag: ReplyTag; start: number; end: number }[] {
       const [q, r] = body.split(RECOMMEND)
       tag.question = q!.trim()
       if (r?.trim()) tag.recommend = r.trim()
+      const context = lines.slice(asked, cur.start).join('\n').trim()
+      if (context) tag.context = context
+      asked = end
     }
     out.push({ tag, start: cur.start, end })
     cur = undefined
   }
-  const lines = text.split('\n')
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
     const f = FENCE.exec(line)?.[1]
@@ -101,14 +106,18 @@ export function tagsOf(events: Event[], from?: string): Tag[] {
 
 /** Tags folded by id, the latest deciding each one's state, oldest first by first sighting. An ask
  *  written again word for word is the same ask (a compaction can carry a reply forward), so it does
- *  not bump the version an answer names. A closed thread keeps the answer its ask got. */
+ *  not bump the version an answer names, and keeps the context it was first asked with: a restated
+ *  ask's own reply is about something else. A closed thread keeps the answer its ask got. */
 export function threadsOf(tags: Tag[], answers: Record<string, Answer> = {}): TagThread[] {
   const byId = new Map<string, TagThread>()
   for (const t of tags) {
     const th = byId.get(t.id) ?? { id: t.id, state: 'open' as TagState, latest: t, version: 0, first: t.at }
-    if (t.kind === 'Ask' && th.ask?.text !== t.text) th.version++
-    if (t.kind === 'Ask') th.ask = t
-    th.latest = t
+    if (t.kind === 'Ask') {
+      const again = th.ask?.text === t.text
+      if (!again) th.version++
+      th.ask = again && th.ask!.context ? { ...t, context: th.ask!.context } : t
+    }
+    th.latest = t.kind === 'Ask' ? th.ask! : t
     byId.set(t.id, th)
   }
   for (const th of byId.values()) {

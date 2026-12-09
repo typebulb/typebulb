@@ -823,8 +823,8 @@ export class MessageList extends Component {
   #askRow(ask: AskPart) {
     const t = this.parent.threads.find(x => x.id === ask.id)
     if (!t?.ask || t.ask.from) return null
-    const head = (label: string) => div({ class: 'ask-row-head' }, `${label} · `, span({ class: 'cs-mono' }, ask.id))
-    if (t.ask.text !== ask.text) return div({ class: 'ask-row stale' }, head('Asked again below'))
+    const head = (label: string) => this.#askHead(label, ask.id)
+    if (t.ask.text !== ask.text) return this.#askAgain(ask.id)
     if (t.state === 'open') return div({ class: 'ask-row open' }, head('Waiting on you'), this.parent.askRow(t))
     const closed = t.state === 'answered' ? undefined : t.latest
     return div({ class: 'ask-row settled' },
@@ -836,12 +836,36 @@ export class MessageList extends Component {
         : 'Waiting for the orchestrator.'))
   }
 
+  #askHead(label: string, id: string) {
+    return div({ class: 'ask-row-head' }, `${label} · `, span({ class: 'cs-mono' }, id))
+  }
+
+  #askAgain(id: string, key?: string) {
+    return div({ class: 'ask-row stale', key }, this.#askHead('Asked again below', id))
+  }
+
+  // Whether each ask copy in msg is written again word for word further down, in this reply or a later
+  // one. Called in the reply's order, so the count of copies so far says which copy this is.
+  #askedAgain(msg: Msg) {
+    const seen = new Map<string, number>()
+    return (ask: AskPart) => {
+      const k = `${ask.id}\n${ask.text}`, n = (seen.get(k) ?? 0) + 1
+      seen.set(k, n)
+      const copies = (m: Msg) => m.asks?.filter(a => a.id === ask.id && a.text === ask.text).length ?? 0
+      if (copies(msg) > n) return true
+      for (let i = this.messages.length - 1; i >= 0 && this.messages[i] !== msg; i--) if (copies(this.messages[i]!)) return true
+      return false
+    }
+  }
+
   // Assistant markdown, cut around each ask's paragraph so the ask stands apart with its row under it.
-  #prose(key: string, text: string, asks: boolean) {
+  // An orchestrator restating an open ask each reply drew a full card per copy: all but the last fold
+  // to one line, as an inline bulb's earlier versions do.
+  #prose(key: string, text: string, asks: boolean, again?: (ask: AskPart) => boolean) {
     if (!asks) return text.trim() ? [this.#mdDiv(key, renderMarkdown(text, this.#planFolds))] : []
     return splitAtAsks(text).flatMap((p, j) => [
       p.md.trim() ? this.#mdDiv(`${key}-${j}`, renderMarkdown(p.md, this.#planFolds)) : null,
-      ...p.ask ? this.#askBlock(`${key}-${j}`, p.ask) : [],
+      ...!p.ask ? [] : again?.(p.ask) ? [this.#askAgain(p.ask.id, `${key}-${j}-again`)] : this.#askBlock(`${key}-${j}`, p.ask),
     ])
   }
 
@@ -901,10 +925,11 @@ export class MessageList extends Component {
   // userMarkdown (clickable @mentions, merged sends), assistant text through renderMarkdown.
   #renderBody(msg: Msg) {
     const asks = !!msg.asks?.length
+    const again = asks ? this.#askedAgain(msg) : undefined
     const key = this.#plansIn(msg).length ? `md-${msg.id}-p${this.#planFolds.latest}` : `md-${msg.id}`
     if (msg.body) {
       return msg.body.flatMap((seg, i) =>
-        typeof seg === 'string' ? this.#prose(`${key}-${i}`, seg, asks) : this.#renderInline(seg))
+        typeof seg === 'string' ? this.#prose(`${key}-${i}`, seg, asks, again) : this.#renderInline(seg))
     }
     if (!msg.text) return null
     // A hand-back, or any turn in a child view, sits in a user bubble but is authored markup, not
@@ -913,7 +938,7 @@ export class MessageList extends Component {
     // markdown a model wrote (TB-Agent-Children.md). Headings, lists and tables there are meant.
     const user = msg.role === 'user' && !msg.agent && !msg.authored
     if (user) return this.#mdDiv(`md-${msg.id}`, userMarkdown(msg))
-    return asks ? this.#prose(key, msg.text, true) : this.#mdDiv(key, renderMarkdown(msg.text, this.#planFolds))
+    return asks ? this.#prose(key, msg.text, true, again) : this.#mdDiv(key, renderMarkdown(msg.text, this.#planFolds))
   }
 
   #plansIn(m: Msg): string[] {
