@@ -44,6 +44,17 @@ export function merged(rows: Row[]): Row[] {
   return s.filter((r, i) => i === 0 || r.at - s[i - 1]!.at >= SAME_MS || r.off !== s[i - 1]!.off)
 }
 
+type Counters = { at: number; idle: number; total: number }
+
+/** One cumulative CPU reading against the base held: busy since it, a sample once it spans LOAD_MS or so, the next base.
+ *  A reading below the base (a reboot) or a base past SILENT_MS (a reopen after an outage) starts a fresh one. */
+export function cpuReading(base: Counters | undefined, now: number, idle: number, total: number): { base: Counters; busy?: number; sample?: boolean } {
+  if (!base || total < base.total || now - base.at > SILENT_MS) return { base: { at: now, idle, total } }
+  if (total === base.total) return { base }
+  const busy = Math.min(1, Math.max(0, 1 - (idle - base.idle) / (total - base.total)))
+  return now - base.at >= LOAD_MS - 1000 ? { base: { at: now, idle, total }, busy, sample: true } : { base, busy }
+}
+
 // The remote's loops. Each prints `L <idle> <total> <memUsedKb> <memTotalKb> <cores>` every tick, idle and total
 // cumulative, and its process listing every LIST_TICKS: PowerShell as one `P <json>` line, sh as `Q`, ps lines, `Z`.
 // Either ends with its session: sh by its next write failing, PowerShell once an ancestor is gone, since Windows'
@@ -101,7 +112,7 @@ class Remote {
   #lastLine = 0
   #opened = 0
   #wrote = 0
-  #counters?: { at: number; idle: number; total: number }
+  #counters?: Counters
   #memTotalMb = 0
   #cores = 1
   #listing?: Listing
@@ -186,16 +197,11 @@ class Remote {
       if (![idle, total, usedKb, totalKb, cores].every(Number.isFinite) || !totalKb) return false
       this.#memTotalMb = totalKb! / 1024
       this.#cores = cores! || 1
-      const c = this.#counters
       // A sample spans LOAD_MS or so of the counters; the ticks between only keep the listing's figure fresh.
-      if (!c) this.#counters = { at: now, idle: idle!, total: total! }
-      else if (total! > c.total) {
-        this.#busy = Math.min(1, Math.max(0, 1 - (idle! - c.idle) / (total! - c.total)))
-        if (now - c.at >= LOAD_MS - 1000) {
-          this.#add({ at: c.at, to: now, cpu: this.#busy, mem: usedKb! / totalKb!, memTotalMb: Math.round(this.#memTotalMb) })
-          this.#counters = { at: now, idle: idle!, total: total! }
-        }
-      }
+      const c = this.#counters, r = cpuReading(c, now, idle!, total!)
+      if (r.busy !== undefined) this.#busy = r.busy
+      if (r.sample) this.#add({ at: c!.at, to: now, cpu: r.busy, mem: usedKb! / totalKb!, memTotalMb: Math.round(this.#memTotalMb) })
+      this.#counters = r.base
       this.#usedMb = usedKb! / 1024
     } else if (l.startsWith('P ')) {
       let rows: CimRow[] = []

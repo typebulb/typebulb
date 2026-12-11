@@ -12,7 +12,7 @@ import { checkFiles, repoMap } from '../agents/core/server/childReport.js'
 import { parseGantt, projectPlan, scheduleEvents, planChecks, ganttFences, contextFacts, planLines, datedGantt, activityOf, type AgentFact } from '../agents/core/plan.js'
 import { scheduleChart } from '../agents/core/client/gantt.js'
 import { machineLine } from '../agents/core/server/machine.js'
-import { loadLine, remoteEvents } from '../agents/core/server/machines.js'
+import { cpuReading, loadLine, remoteEvents } from '../agents/core/server/machines.js'
 import { inProject, processLabel, groupProcesses } from '../agents/core/server/processes.js'
 import type { Event } from '../agents/core/events.js'
 import type { ChildRow } from '../agents/core/client/types.js'
@@ -645,8 +645,12 @@ describe('plan', () => {
     expect(scheduleEvents(project(at(16, 30), 420_000)).get(`plan-old:${at(16, 0)}:1`)).toBe('Schedule: plan old: no new gantt in 30m, 20k of context since.')
     expect(old(project(at(16, 25), 530_000))).toEqual([`plan-old:${at(16, 0)}:1`])
     expect(old(project(at(17, 1), 420_000))).toEqual([`plan-old:${at(16, 0)}:2`])
-    // Held while an ask is open, and once every bar has finished.
+    // Held while an ask is open and no agent runs, and once every bar has finished.
     expect([...scheduleEvents(project(at(17, 1), 420_000), true).keys()].filter(k => k.startsWith('plan-old:'))).toEqual([])
+    // An agent running beside the open ask keeps it: the orchestrator works on.
+    const working: AgentFact[] = [...agents, { id: 'v', name: 'verify', state: 'running', started: at(16, 50) }]
+    expect([...scheduleEvents(projectPlan(plan, 1, working, contextFacts(points(420_000), working), at(17, 1)), true).keys()].filter(k => k.startsWith('plan-old:')))
+      .toEqual([`plan-old:${at(16, 0)}:2`])
     expect(old(projectPlan(parseGantt('gantt\n a :done, a1, 16:00, 5m', at(16, 0)), 1, [], undefined, at(17, 0)))).toEqual([])
   })
 
@@ -760,6 +764,20 @@ describe('plan', () => {
       if (was === undefined) delete process.env.TYPEBULB_SERVERS_DIR
       else process.env.TYPEBULB_SERVERS_DIR = was
     }
+  })
+
+  it('reads a remote\'s CPU from its cumulative counters, afresh after a reboot or an outage', () => {
+    const t = 1_000_000, a = cpuReading(undefined, t, 100, 1000)
+    expect(a).toEqual({ base: { at: t, idle: 100, total: 1000 } })
+    // A tick between samples gives the listing its figure; ten seconds on is a sample, its end the next base.
+    expect(cpuReading(a.base, t + 5000, 350, 1500)).toEqual({ base: a.base, busy: 0.5 })
+    expect(cpuReading(a.base, t + 10_000, 600, 2000)).toEqual({ base: { at: t + 10_000, idle: 600, total: 2000 }, busy: 0.5, sample: true })
+    // Rebooted, its counters below the base: a fresh base, then samples again (testbox read blank for hours, 2026-12-11).
+    const r = cpuReading(a.base, t + 10_000, 5, 50)
+    expect(r).toEqual({ base: { at: t + 10_000, idle: 5, total: 50 } })
+    expect(cpuReading(r.base, t + 20_000, 505, 1050)).toMatchObject({ busy: 0.5, sample: true })
+    // Back after an outage: no sample spans it.
+    expect(cpuReading(a.base, t + 5 * 60_000, 9000, 90_000)).toEqual({ base: { at: t + 5 * 60_000, idle: 9000, total: 90_000 } })
   })
 
   it('finds a project\'s processes by its folder on their command line, and names each by what it runs', () => {

@@ -357,7 +357,7 @@ export const PLAN_OLD_TOKENS = 100_000
  *  `plan stale`, agents running that a plan posted after they started doesn't name, keyed to the agents so a
  *  re-posted plan doesn't wake again (one spawned since the plan is `plan old`'s to catch); `plan old`, no new
  *  version in PLAN_OLD_MS or PLAN_OLD_TOKENS of context, again at each further interval, while bars remain and
- *  no ask is open; `plan check`, what the posted plan says against itself, once per version. All three are
+ *  agents run or no ask is open; `plan check`, what the posted plan says against itself, once per version. All three are
  *  contract phrases. None waits for a turn to end: a busy orchestrator's turns run back to back, so a wake
  *  held for a turn's end never came (takeoff's session 166). A bar ready, not started is for the chart and
  *  the status lines only. */
@@ -368,7 +368,9 @@ export function scheduleEvents(p: Projection, asking = false): Map<string, strin
     `Schedule: plan stale: ${un.length} agent${un.length === 1 ? '' : 's'} no bar names: ${un.map(a => a.name).join(', ')}.`)
   const age = p.now - p.plan.at, grown = p.context?.sincePlan ?? 0
   const n = Math.max(Math.floor(age / PLAN_OLD_MS), Math.floor(grown / PLAN_OLD_TOKENS))
-  if (n && !asking && p.bars.some(b => !b.milestone && !finished(b.state)))
+  // An open ask holds it only while no agent runs: an orchestrator working on beside an ask still owes its plan.
+  const working = p.agents.some(a => (a.state === 'running' || a.state === 'failing') && a.ended === undefined)
+  if (n && (!asking || working) && p.bars.some(b => !b.milestone && !finished(b.state)))
     out.set(`plan-old:${p.plan.at}:${n}`, `Schedule: plan old: no new gantt in ${mins(age)}, ${tokens(grown)} of context since.`)
   for (const [k, t] of planChecks(p)) out.set(`plan-check:${p.plan.at}:${k}`, `Schedule: plan check: ${t}`)
   return out

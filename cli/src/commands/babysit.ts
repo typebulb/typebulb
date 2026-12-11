@@ -40,7 +40,7 @@ const TOOL = 'typebulb_babysit'
  *
  * Exit 0: delivered. 1: cannot babysit here. 2: gave up after the cap. 3: the session has ended, so
  * nobody is left to wake. 4: an event was found but its wake was refused. 5: a newer babysit took
- * this session over.
+ * this session over (0 under the hook, where Claude Code shows any exit but 0 and 2 as a failed Stop hook).
  */
 export async function runBabysit(mode: string | undefined, slowMs?: number, hook = false): Promise<void> {
   loadEnv(mode)
@@ -82,7 +82,10 @@ export async function runBabysit(mode: string | undefined, slowMs?: number, hook
     // Checked before any event, so a babysit nobody waits on never consumes one. Only another pid
     // counts: a missing lock is one the filesystem refused, and this one watches unlocked.
     const holder = lockHolder(lockFile)
-    if (holder !== undefined && holder !== process.pid) end(5, 'A newer babysit took over this session.')
+    if (holder !== undefined && holder !== process.pid) {
+      if (hook) end(0)
+      end(5, 'A newer babysit took over this session.')
+    }
     if (adapter.sessionEnded?.(sessionId, cwd)) end(3, 'The session this babysits has ended.')
     const s = sessionChildren(adapter, cwd, sessionId)
     const { reports } = await sessionStatus(adapter, cwd, s)

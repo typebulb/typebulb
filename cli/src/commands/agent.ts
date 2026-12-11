@@ -149,9 +149,9 @@ async function launchAndReport(version: string, name: string, t: LaunchClock): P
 
 /**
  * Interactive disambiguation for the ambiguous branch — TTY-only. Returns the chosen harness name, or
- * `undefined` to defer to the printed message (no terminal to prompt on, or no usable answer). One shot,
- * no re-ask loop: Enter takes the default (first), a number picks by position, a bare harness name picks
- * directly. Reachable only by a human — an agent is resolved by its env marker before this point — and
+ * `undefined` to defer to the printed message (no terminal to prompt on). One keypress picks, no Enter
+ * after it: a listed number, or Enter alone for the default (first); other keys are ignored, Ctrl-C quits.
+ * Single digits, so up to nine harnesses. Reachable only by a human — an agent is resolved by its env marker before this point — and
  * the stdin/stdout `isTTY` gate is the belt-and-suspenders second check that keeps it off any agent.
  */
 async function promptHarness(version: string, names: string[]): Promise<string | undefined> {
@@ -164,16 +164,26 @@ async function promptHarness(version: string, names: string[]): Promise<string |
     '',
   ]
   process.stdout.write(menu.join('\n') + '\n')
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-  try {
-    const answer = (await new Promise<string>(res => rl.question('  Open which? [1]: ', res))).trim()
-    if (answer === '') return names[0]                          // Enter ⇒ default (first registered)
-    const n = Number(answer)
-    if (Number.isInteger(n) && n >= 1 && n <= names.length) return names[n - 1]
-    return names.find(name => name === answer.toLowerCase())    // a harness name typed directly, or undefined
-  } finally {
-    rl.close()
-  }
+  process.stdout.write('  Open which? [1]: ')
+  const stdin = process.stdin
+  readline.emitKeypressEvents(stdin)
+  stdin.setRawMode(true)
+  stdin.resume()
+  // 0 is Ctrl-C: raw mode turns it into a key, so it quits here rather than by signal.
+  const pick = await new Promise<number>(res => {
+    const onKey = (s: string | undefined, key?: readline.Key) => {
+      const n = key?.ctrl && key.name === 'c' ? 0 : key?.name === 'return' || key?.name === 'enter' ? 1 : /^[1-9]$/.test(s ?? '') ? Number(s) : -1
+      if (n < 0 || n > names.length) return
+      stdin.off('keypress', onKey)
+      res(n)
+    }
+    stdin.on('keypress', onKey)
+  })
+  stdin.setRawMode(false)
+  stdin.pause()
+  process.stdout.write(`${pick || '^C'}\n`)
+  if (!pick) process.exit(130)
+  return names[pick - 1]
 }
 
 /**
