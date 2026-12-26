@@ -13,7 +13,9 @@ const REFRESH_MS = 2000
 const LATE_ASK_MS = 30 * 60_000
 
 type Other = { id: string; name: string; state: string; at: number; brief: string }
-type BoardData = { threads: TagThread[]; agents: StatusReport[]; others: Other[] }
+type Neighbour = { id: string; name: string; passed: boolean }
+type Chain = { next?: Neighbour; previous?: Neighbour; stopped?: boolean }
+type BoardData = { threads: TagThread[]; agents: StatusReport[]; others: Other[]; handoff?: Chain }
 type Source = { onChange: () => void; reveal: (tag: Tag) => void; openChild: (id: string) => void; asks: AskActions }
 
 const isToday = (ms: number | undefined, now: number) => !!ms && new Date(ms).toDateString() === new Date(now).toDateString()
@@ -68,6 +70,7 @@ export class BoardView extends Component {
           div({ class: ['cs-tile', open.length ? 'bd-waiting' : 'bd-clear'] }, open.length ? `${open.length} waiting on you` : 'Nothing waits on you'),
           answered.length ? div({ class: 'cs-tile' }, `${answered.length} answered, waiting for the orchestrator`) : null)),
       this.#error ? div({ class: 'child-status-note err' }, this.#error) : null,
+      d.handoff ? this.#chain(d.handoff) : null,
       this.#asks(open, now),
       answered.length ? div({ class: 'cs-section' },
         div({ class: 'cs-h bd-h answered' }, 'Answered, waiting for the orchestrator', span({ class: 'cs-count' }, String(answered.length))),
@@ -81,6 +84,20 @@ export class BoardView extends Component {
       !d.threads.length ? div({ class: 'child-status-note' },
         'No tags in this session yet. An orchestrator writes **Ask [id]:** … *Recommend:* … in a reply, and it lands here.') : null,
     )
+  }
+
+  // The sessions either side of this one (TB-Agent-Handoff.md), and the stop while it may still hand off.
+  #chain({ next, previous, stopped }: Chain) {
+    const link = (n: Neighbour) => a({ class: 'cs-link', title: 'Show this session',
+      onClick: (e: MouseEvent) => { e.preventDefault(); void tb.server.attach(n.id) } }, n.name)
+    return div({ class: 'cs-section' },
+      div({ class: 'cs-h' }, 'Handoff'),
+      div({ class: 'bd-chain' },
+        previous ? div({}, previous.passed ? 'Took over from ' : 'Reading in; still in charge: ', link(previous)) : null,
+        next ? div({}, next.passed ? 'Handed off to ' : 'Successor reading in: ', link(next)) : null,
+        stopped === undefined ? null : div({},
+          button({ class: 'bd-btn', onClick: () => { void tb.server.stopHandoffs(!stopped).then(() => this.sync(true)) } }, stopped ? 'Allow handoffs again' : 'Stop after this session'),
+          span({ class: 'cs-dim' }, stopped ? ' This session starts no successor. It keeps running until it finishes.' : ' It keeps running, and starts no successor.'))))
   }
 
   // `tone` gives the heading the colour of what it holds, the transcript ask card's left bar.

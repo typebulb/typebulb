@@ -71,6 +71,8 @@ typebulb status [agent]        A sub-agent's status: what it waits on, its comma
 typebulb status --slow <dur>   When a call counts as slow for this session (default 3m)
 typebulb babysit               Watch your session silently; a line wakes you when a sub-agent or the user's answer needs you (Claude Code: run it once, it stays on until the session ends; Codex: run it in the background, and again after each wake)
 typebulb babysit --slow <dur>  When a call counts as slow for this session (default 3m)
+typebulb handoff "<prompt>"    Start your successor in the background on this opening prompt ('-' reads stdin); bare, prints who is in charge as JSON (Claude Code)
+typebulb handoff --pass        Give the successor control
 typebulb --no-watch <file>     Disable hot reload
 typebulb --no-open <file>      Open nothing at launch, not even inside VS Code
 typebulb --mode <name> <file>  Also load .env.<name> on top of .env / .env.local
@@ -312,6 +314,15 @@ Post your plan as a `mermaid` `gantt` in a reply and the mirror's schedule draws
 - **Follow each landing bar with its put-back bar**, price what bars cost your context with `%% cost 20k` (every bar) or `%% cost v 5k, cl 80k` (by id), and state your capacities: `%% budget 650k` (context to close within) and `%% slots 3` (agents at once; your own `active` bars fill none).
 - **Babysit wakes you on three facts, mid-turn or not, each answered by a re-post:** `plan stale` (a running agent your latest plan doesn't name: every plan you post names every agent running), `plan old` (no new gantt in 30 minutes or 100K of context) and `plan check` (lines it can't read, a bar `active` before what it waits on ends, the ETA's context past the budget, 10 minutes or more before the last bar with fewer agents than slots). A bar `ready, not started` is a line in `typebulb status`. Otherwise re-post when the plan's shape changes, never for drift: `typebulb status` prints it.
 - **Work on other machines:** name their SSH aliases in `.env.local` (`TB_MACHINES=bench-2`) and each one's load is drawn under this machine's and stated by `typebulb status`, which also flags one sitting idle while this machine works hard; babysit wakes you once one stops answering for a minute, and again when it answers. Restart the mirror after changing it.
+
+### Handing off to a new session
+
+When your context fills, start your own successor, so the work goes on with the user away (Claude Code).
+
+- **Start it early:** `typebulb handoff "<opening prompt>"`, the prompt naming the documents a new session reads. It reads in and messages you its plan while you finish.
+- **Correct its plan, then `typebulb handoff --pass`.** Until then you are in charge and it changes nothing. After, start nothing new: finish what you have running, send it the results and answer its questions.
+- **The user sets how many may run without them**, as `TB_HANDOFFS=2` in `.env.local`. Never set it yourself. At the limit, post an ask; their answer starts the count again.
+- **As the successor**, babysit is already on, and wakes you when control is yours.
 
 ## Sizing
 

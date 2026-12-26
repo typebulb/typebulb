@@ -244,6 +244,15 @@ export abstract class AgentAdapter<E = unknown> {
    *  agents message each other with). Batch like `sessionsWorking`; absent ⇒ the harness has none. */
   sessionNames?(): Map<string, string>
 
+  // ── handoff (optional capability — TB-Agent-Handoff.md) ──
+  /** Start a session that needs no terminal, in `cwd` itself; rejects when the harness refuses. Resolves to
+   *  a line for the outgoing session where the new one lacks something its own has. */
+  startSession?(o: { cwd: string; name: string; mode: string; prompt: string }): Promise<string | undefined>
+  /** The session started under `name`, running or not. Rejects when the harness can't say, since "none" starts one. */
+  sessionNamed?(name: string): Promise<string | undefined>
+  /** A transcript's permission mode as `startSession` takes it, when the user spoke in it, and whether the agent has replied. */
+  handoffFacts?(file: string): { mode?: string; spoke: number[]; replied: boolean; error?: string }
+
   // ── picker + search ──
   /** The session's dropdown title/preview (harness-specific precedence). */
   abstract readPreview(file: string): string

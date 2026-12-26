@@ -12,12 +12,22 @@ import { latestProjection, scheduleEvents } from '../../agents/core/plan.js'
 import { heavyProcesses, heavyText } from '../../agents/core/server/processes.js'
 import { machineAlarm, type LoadKind } from '../../agents/core/server/machine.js'
 import { remoteEvents } from '../../agents/core/server/machines.js'
+import { handoffEvents, inCharge } from '../../agents/core/server/handoff.js'
 import { childAdapters } from './status.js'
 
 const POLL_MS = 10_000
 // Housekeeping, as `wait`'s cap is: an orphan whose parent is gone should not watch for ever.
 const GIVE_UP_MS = 12 * 60 * 60_000
 const TOOL = 'typebulb_babysit'
+
+// A session's fired state, which is also its switch.
+const stateFileOf = (sessionId: string) => join(typebulbHome(), 'babysit', `${sessionId}.json`)
+/** Turn babysit on for a session a handoff started, before it has run a command of its own. */
+export function babysitOn(sessionId: string) {
+  const file = stateFileOf(sessionId)
+  mkdirSync(join(file, '..'), { recursive: true })
+  if (!existsSync(file)) writeFileSync(file, '[]')
+}
 
 /**
  * `typebulb babysit` — watch the calling session and stay silent until it needs the parent: a
@@ -58,7 +68,7 @@ export async function runBabysit(mode: string | undefined, slowMs?: number, hook
   }
 
   const dir = join(typebulbHome(), 'babysit')
-  const stateFile = join(dir, `${sessionId}.json`)
+  const stateFile = stateFileOf(sessionId)
   const lockFile = join(dir, `${sessionId}.lock`)
   const save = (keys: string[]) => { try { writeFileSync(stateFile, JSON.stringify(keys)) } catch {} }
   try { mkdirSync(dir, { recursive: true }) } catch {}
@@ -87,6 +97,8 @@ export async function runBabysit(mode: string | undefined, slowMs?: number, hook
       end(5, 'A newer babysit took over this session.')
     }
     if (adapter.sessionEnded?.(sessionId, cwd)) end(3, 'The session this babysits has ended.')
+    // Read afresh: the copy this one replaced may have fired while both ran, and what it said isn't said twice.
+    try { fired = JSON.parse(readFileSync(stateFile, 'utf8')) as string[] } catch {}
     const s = sessionChildren(adapter, cwd, sessionId)
     const { reports } = await sessionStatus(adapter, cwd, s)
     // The session's tags, read incrementally across polls: an owner's answer on the board wakes it.
@@ -97,8 +109,14 @@ export async function runBabysit(mode: string | undefined, slowMs?: number, hook
     const midTurn = !!adapter.sessionsWorking?.(cwd)?.has(sessionId)
     const parentBusy = midTurn || s.live && sessionBackground(adapter, s.file).some(at => since === undefined || (at ?? 0) >= since)
     const events = babysitEvents(reports, Date.now(), parentBusy, sessionSlowMs(sessionId), threads)
-    const plan = latestProjection(sessionSchedule(adapter, cwd, s, Date.now()), Date.now())
-    if (plan) for (const [k, t] of scheduleEvents(plan, threads.some(t => t.state === 'open'))) events.set(k, t)
+    // The schedule is for the session in charge: a successor reading in, or one that has passed control, is
+    // woken about its own agents but never for want of a plan or of agents.
+    if (inCharge(sessionId) !== sessionId) events.delete('idle')
+    else {
+      const plan = latestProjection(sessionSchedule(adapter, cwd, s, Date.now()), Date.now())
+      if (plan) for (const [k, t] of scheduleEvents(plan, threads.some(t => t.state === 'open'))) events.set(k, t)
+    }
+    for (const [k, t] of handoffEvents(adapter, cwd, sessionId, Date.now())) events.set(k, t)
 
     // The project's heavy processes, read only when a wake needs them: idle isn't idle while they run.
     let heavy: Awaited<ReturnType<typeof heavyProcesses>> | undefined
@@ -123,6 +141,8 @@ export async function runBabysit(mode: string | undefined, slowMs?: number, hook
     // dropping it there made every re-arm fire the same notice again.
     if (!fresh.length) { fired = fired.filter(k => events.has(k) || k === 'idle' && parentBusy || held(k)); save(fired) }
     else {
+      // Replaced while it looked: the newer copy finds the same event and says it.
+      if (![undefined, process.pid].includes(lockHolder(lockFile))) continue
       const text = fresh.map(([, t]) => t).join('\n')
       if (adapter.wake) {
         // When it was seen and when the host took it, apart: a slow wake is then placeable.

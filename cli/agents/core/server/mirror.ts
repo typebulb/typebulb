@@ -11,6 +11,7 @@ import { entryEvents, sessionLive as sessionLiveOf, transcriptIndex, type Transc
 import { lastEntryAt } from './sessions.js'
 import { sessionStatus, childrenWithState } from './childReport.js'
 import { sessionThreads, saveAnswer } from './board.js'
+import { handoffView, setStopped } from './handoff.js'
 import { sessionSchedule } from './schedule.js'
 import type { ScheduleFacts } from '../plan.js'
 import { machineFacts, startMachineSampler } from './machine.js'
@@ -890,7 +891,14 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
     const moving = new Set(s.children.filter(c => c.state === 'running' || c.failing && c.state !== 'stopped').map(c => c.id))
     const { reports } = moving.size ? await sessionStatus(adapter, state.cwd, s, moving) : { reports: [] }
     const others = s.children.filter(c => !moving.has(c.id)).map(c => ({ id: c.id, name: childName(c), state: c.state, at: c.mtime, brief: briefs.get(c.id) ?? '' }))
-    return { threads, agents: reports, others }
+    return { threads, agents: reports, others, ...adapter.startSession ? { handoff: handoffView(state.cwd, state.sessionId) } : {} }
+  }
+
+  // The user's stop on a chain of handoffs (TB-Agent-Handoff.md): the attached session starts no successor.
+  async function stopHandoffs(on: boolean) {
+    if (!state.sessionId) return { ok: false, error: 'no session attached' }
+    setStopped(state.sessionId, !!on)
+    return { ok: true }
   }
 
   // The owner's click on an ask: recorded for babysit and status, and logged as `[answer …]` for an
@@ -1091,5 +1099,5 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
   sweepStaleLocks(state.cwd)
   refreshActive()
 
-  return { info, poll, logInlineStatus, listSessions, searchSessions, attach, listChildren, openChild, closeChild, composerSend, composerStop, composerNew, composerFiles, findFiles, knownFiles, composerUiRespond, composerRpc, composerPaste, composerPasteRead, summarizeTurn, childStatus, board, answerAsk, schedule, shutdownComposer }
+  return { info, poll, logInlineStatus, listSessions, searchSessions, attach, listChildren, openChild, closeChild, composerSend, composerStop, composerNew, composerFiles, findFiles, knownFiles, composerUiRespond, composerRpc, composerPaste, composerPasteRead, summarizeTurn, childStatus, board, answerAsk, stopHandoffs, schedule, shutdownComposer }
 }

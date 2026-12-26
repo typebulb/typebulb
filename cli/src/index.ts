@@ -39,6 +39,7 @@ import { runGet } from './commands/get.js'
 import { runPut } from './commands/put.js'
 import { runStatus } from './commands/status.js'
 import { runBabysit } from './commands/babysit.js'
+import { runHandoff } from './commands/handoff.js'
 import { ensureHarnessSupport } from './agentViewer/resolve.js'
 import { runWeb } from './run/web.js'
 import { runAgentViewer } from './agentViewer/serve.js'
@@ -109,6 +110,10 @@ async function main(): Promise<void> {
   }
   if (args.subcommand === 'babysit') {
     await runBabysit(args.mode, args.slowMs, args.hook)
+    return
+  }
+  if (args.subcommand === 'handoff') {
+    await runHandoff(args.handoffPrompt, args.pass)
     return
   }
   if (args.subcommand === 'send') {

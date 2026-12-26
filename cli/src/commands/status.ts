@@ -4,6 +4,7 @@ import { detectCallerHarness } from '../agentViewer/resolve.js'
 import { sessionsWithChildren, sessionChildren, callerScope, matchChildren, sessionStatus, sessionSlowMs, type SessionChildren } from '../../agents/core/server/childReport.js'
 import { sessionThreads } from '../../agents/core/server/board.js'
 import { sessionSchedule } from '../../agents/core/server/schedule.js'
+import { handoffLine } from '../../agents/core/server/handoff.js'
 import { machineLine } from '../../agents/core/server/machine.js'
 import { loadLine } from '../../agents/core/server/machines.js'
 import { processLine } from '../../agents/core/server/processes.js'
@@ -47,7 +48,8 @@ export async function runStatus(query: string | undefined, mode: string | undefi
       const plan = facts && latestProjection(facts, Date.now())
       const tagged = s ? asksLines(sessionThreads(adapter, cwd, s.sessionId, s.file, s.children).threads, Date.now()) : []
       const machine = [loadLine(machineLine(Date.now()), Date.now()), await processLine(cwd)].filter(Boolean)
-      const head = [...plan ? planLines(plan, facts.lanes) : [], ...machine]
+      const chain = s && handoffLine(s.sessionId)
+      const head = [...chain ? [chain] : [], ...plan ? planLines(plan, facts.lanes) : [], ...machine]
       const lead = [...head, ...head.length && tagged.length ? [''] : [], ...tagged]
       if (!s?.children.length) {
         if (own) { sessionSlowMs(own, slowMs); console.log([...lead, ...lead.length ? [''] : [], 'No sub-agents in this session yet.'].join('\n')); return }

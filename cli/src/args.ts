@@ -9,7 +9,7 @@ import { detectCallerHarness } from './agentViewer/resolve.js'
 export const DEFAULT_SEND_WAIT_MS = 5000
 
 export interface CliArgs {
-  subcommand: 'run' | 'call' | 'check' | 'predict' | 'logs' | 'wait' | 'stop' | 'restart' | 'trust' | 'untrust' | 'agent' | 'models' | 'slug' | 'send' | 'pull' | 'push' | 'get' | 'put' | 'status' | 'babysit'
+  subcommand: 'run' | 'call' | 'check' | 'predict' | 'logs' | 'wait' | 'stop' | 'restart' | 'trust' | 'untrust' | 'agent' | 'models' | 'slug' | 'send' | 'pull' | 'push' | 'get' | 'put' | 'status' | 'babysit' | 'handoff'
   file: string
   /** `call <file> <fn> [arg…]`: the server.ts export to invoke. */
   fn?: string
@@ -94,6 +94,10 @@ export interface CliArgs {
   /** `babysit --hook`: run as the harness's own hook (Claude Code's Stop hook, TB-Agent-Babysit.md),
    *  never typed by an agent: a wake is exit 2 with the lines on stderr. */
   hook?: boolean
+  /** `handoff "<prompt>"`: the successor's opening prompt, `-` for stdin. Absent prints who is in charge. */
+  handoffPrompt?: string
+  /** `handoff --pass`: give the started successor control (TB-Agent-Handoff.md). */
+  pass?: boolean
   /** `stop --bulbs|--agent|--global`: batch reaping by category instead of one file/pid target.
    *  `bulbs`/`agent` are scoped to this project (this cwd's bulbs / its mirror); `global` reaps every
    *  bulb and mirror across all projects — the housekeeping verb for the orphan pile. */
@@ -151,7 +155,7 @@ export function parseArgs(args: string[]): CliArgs {
   // Subcommand detection (first positional arg). `agent` is special: it carries an optional
   // `:<name>` target (`agent:claude` serves that mirror; bare `agent` ensures one is up and
   // emits the skill pointer + status).
-  const SUBCOMMANDS = ['call', 'check', 'predict', 'logs', 'wait', 'stop', 'restart', 'trust', 'untrust', 'models', 'slug', 'send', 'pull', 'push', 'get', 'put', 'status', 'babysit'] as const
+  const SUBCOMMANDS = ['call', 'check', 'predict', 'logs', 'wait', 'stop', 'restart', 'trust', 'untrust', 'models', 'slug', 'send', 'pull', 'push', 'get', 'put', 'status', 'babysit', 'handoff'] as const
   const first = args[0]
   if (first === 'agent' || first?.startsWith('agent:')) {
     result.subcommand = 'agent'
@@ -223,6 +227,8 @@ export function parseArgs(args: string[]): CliArgs {
       result.wake = true
     } else if (arg === '--hook') {
       result.hook = true
+    } else if (arg === '--pass') {
+      result.pass = true
     } else if (arg === '--match') {
       const m = args[++i]
       if (m === undefined) {
@@ -292,10 +298,10 @@ export function parseArgs(args: string[]): CliArgs {
         process.exit(1)
       }
       result.argsJson = value
-    } else if (!arg.startsWith('-') || (arg === '-' && result.subcommand === 'send')) {
-      // `send <file> -` reads the message from stdin, so its bare `-` is a positional, not a flag.
-      // Scoped to send: elsewhere a lone `-` stays an unknown option, keeping `call`'s --args hint.
-      if (['call', 'send', 'get', 'put', 'slug', 'status'].includes(result.subcommand)) callPositionals.push(arg)
+    } else if (!arg.startsWith('-') || (arg === '-' && ['send', 'handoff'].includes(result.subcommand))) {
+      // `send <file> -` and `handoff -` read stdin, so their bare `-` is a positional, not a flag.
+      // Scoped to them: elsewhere a lone `-` stays an unknown option, keeping `call`'s --args hint.
+      if (['call', 'send', 'get', 'put', 'slug', 'status', 'handoff'].includes(result.subcommand)) callPositionals.push(arg)
       else result.file = arg
     } else {
       // Unknown flag: fail rather than silently ignore — a typo'd `--no-wath` running with watch
@@ -344,6 +350,15 @@ export function parseArgs(args: string[]): CliArgs {
   }
 
   if (result.subcommand === 'status' && callPositionals.length) result.statusQuery = callPositionals.join(' ')
+
+  // handoff ["<prompt>"] | --pass: one form at a time, and one argument, so a shell-split prompt is refused.
+  if (result.subcommand === 'handoff') {
+    if (callPositionals.length > 1 || (result.pass && callPositionals.length)) {
+      console.error('Usage: typebulb handoff "<opening prompt>" | typebulb handoff --pass')
+      process.exit(1)
+    }
+    result.handoffPrompt = callPositionals[0]
+  }
 
   // get <file> <kind>: exactly one block per invocation — stdout owns one payload (TB-Get-Put.md).
   if (result.subcommand === 'get') {
@@ -473,6 +488,12 @@ Usage:
                                  the session ends. Codex: run it in the
                                  background, and again after each wake.
                                  Both take --slow (below).
+  typebulb handoff "<prompt>"    Start your successor as a background session on
+                                 this opening prompt ('-' reads stdin). It reads in
+                                 and sends you its plan; 'typebulb handoff --pass'
+                                 then gives it control. Bare, prints who is in
+                                 charge as JSON. Runs up to TB_HANDOFFS times
+                                 without the user, who sets it. Claude Code.
 
 Options:
   -f, --follow                Stream new log output until interrupted (logs)

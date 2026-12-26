@@ -6,6 +6,8 @@ import { byAncestry } from '../agents/core/order.js'
 import { childDigest, editedFiles, commandsOf, notable, quietRuns, quietRunsLine, babysitEvents, standingStreaks, fileTouches, sharedFiles, agentReport, statusText, overviewText, laneRuns, NO_GIT } from '../agents/core/childStatus.js'
 import { tagsIn, tagsOf, threadsOf, briefOf, splitAtAsks } from '../agents/core/tags.js'
 import { sessionTags, sessionBackground, sessionPlanFacts } from '../agents/core/server/tagIndex.js'
+import { handoffEvents, handoffFrom, handoffLimit, handoffsUsed, handoffState, handoffView, inCharge, saveHandoff, setStopped } from '../agents/core/server/handoff.js'
+import { saveAnswer } from '../agents/core/server/board.js'
 import { ClaudeAdapter } from '../agents/claude/server/adapter.js'
 import { isRead, commandLabel } from '../agents/core/shell.js'
 import { checkFiles, repoMap } from '../agents/core/server/childReport.js'
@@ -491,6 +493,82 @@ describe('tags', () => {
 })
 
 describe('plan', () => {
+describe('handoff', () => {
+  // A project of three sessions, a → b → c, under a home and a Claude folder of its own.
+  const setup = () => {
+    const root = mkdtempSync(join(tmpdir(), 'tb-handoff-')), cwd = join(root, 'proj')
+    process.env.TYPEBULB_SERVERS_DIR = join(root, 'home', 'servers')
+    const adapter = new ClaudeAdapter(root), sessions = adapter.sessionsDir(cwd)
+    mkdirSync(sessions, { recursive: true }); mkdirSync(join(root, 'home'), { recursive: true }); mkdirSync(cwd)
+    const file = (id: string) => join(sessions, `${id}.jsonl`)
+    const says = (id: string, kind: string, at: number, extra: object = {}) => appendFileSync(file(id),
+      JSON.stringify({ type: 'user', origin: { kind }, timestamp: new Date(at).toISOString(), permissionMode: 'default', message: { role: 'user', content: 'x' }, ...extra }) + '\n')
+    const replies = (id: string, extra: object = {}) => appendFileSync(file(id), JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'hi' }] }, ...extra }) + '\n')
+    const hand = (from: string, to: string, startedAt: number, passedAt?: number) => saveHandoff({ from, fromName: from, cwd, name: `${to}-name`, to, startedAt, passedAt })
+    return { cwd, adapter, file, says, replies, hand }
+  }
+
+  it('counts handoffs since the user last spoke, an opening prompt and a peer\'s message being no word', () => {
+    const { cwd, adapter, says, hand } = setup()
+    says('a', 'human', 100); hand('a', 'b', 200, 250)
+    says('b', 'human', 201); says('b', 'peer', 300); says('b', 'task-notification', 310); hand('b', 'c', 400, 450)
+    says('c', 'human', 401)
+    expect(handoffsUsed(adapter, cwd, 'c')).toBe(2)
+    // A message typed mid-turn is one, in any session of the chain, and so is an answer on the board.
+    says('b', '', 420, { type: 'attachment', origin: undefined, attachment: { type: 'queued_command', origin: { kind: 'human' } } })
+    expect(handoffsUsed(adapter, cwd, 'c')).toBe(0)
+    hand('c', 'd', 500, 550); says('d', 'human', 501)
+    expect(handoffsUsed(adapter, cwd, 'd')).toBe(1)
+    saveAnswer('c', 'x', { version: 1, choice: 'accept', at: 600 })
+    expect(handoffsUsed(adapter, cwd, 'd')).toBe(0)
+  })
+
+  it('is off until the user sets a limit, and offers the stop only then', () => {
+    const { cwd } = setup()
+    expect([handoffLimit(cwd), handoffView(cwd, 'a')]).toEqual([0, undefined])
+    writeFileSync(join(cwd, '.env.local'), 'TB_HANDOFFS=2\n')
+    expect([handoffLimit(cwd), handoffView(cwd, 'a')]).toEqual([2, { stopped: false }])
+    setStopped('a', true)
+    expect(handoffView(cwd, 'a')).toEqual({ stopped: true })
+  })
+
+  it('keeps the outgoing session in charge until it passes control, then wakes the successor', () => {
+    const { cwd, adapter, replies, hand } = setup()
+    hand('a', 'b', 0)
+    expect([inCharge('a'), inCharge('b')]).toEqual(['a', 'a'])
+    expect(handoffState(cwd)).toMatchObject({ inCharge: { session: 'a' }, readingIn: { session: 'b' } })
+    expect(handoffEvents(adapter, cwd, 'a', 4 * min).size).toBe(0)
+    // A usage limit reads as what it is, not as a start that failed.
+    replies('b', { entrypoint: 'sdk-cli' })   // the turn that created a Code Mode session is no reply
+    replies('b', { isApiErrorMessage: true, message: { content: [{ type: 'text', text: 'usage limit reached' }] } })
+    expect(handoffEvents(adapter, cwd, 'a', 6 * min).get('handoff-silent')).toMatch(/has not replied 6m after it started\. Its last line is an error: usage limit reached/)
+    replies('b')
+    expect(handoffEvents(adapter, cwd, 'a', 6 * min).size).toBe(0)
+    hand('a', 'b', 0, 7 * min)
+    expect([inCharge('a'), inCharge('b')]).toEqual(['b', 'b'])
+    expect(handoffEvents(adapter, cwd, 'b', 8 * min).get('handoff-passed')).toBe('Handoff: "a" passed you control. You are in charge.')
+  })
+
+  it('gives the successor control once the outgoing session has ended and gone quiet, and tells that session', () => {
+    const { cwd, adapter, says, replies, hand } = setup()
+    says('a', 'human', 0); hand('a', 'b', 0); replies('b')
+    expect(handoffEvents(adapter, cwd, 'b', Date.now() + min).size).toBe(0)
+    expect(handoffEvents(adapter, cwd, 'b', Date.now() + 6 * min).get('handoff-passed')).toMatch(/ended without passing control, so you are in charge/)
+    expect(handoffFrom('a')).toMatchObject({ lapsed: true })
+    expect(handoffEvents(adapter, cwd, 'a', Date.now() + 7 * min).get('handoff-lapsed')).toMatch(/Start no new work/)
+  })
+
+  it('reads the permission mode a transcript ends in, and none it does not know', () => {
+    const { adapter, file, says } = setup()
+    says('a', 'human', 0)
+    expect(adapter.handoffFacts(file('a')).mode).toBe('manual')
+    appendFileSync(file('a'), JSON.stringify({ type: 'permission-mode', permissionMode: 'bypassPermissions' }) + '\n')
+    expect(adapter.handoffFacts(file('a')).mode).toBe('bypassPermissions')
+    appendFileSync(file('a'), JSON.stringify({ type: 'permission-mode', permissionMode: 'someday' }) + '\n')
+    expect(adapter.handoffFacts(file('a')).mode).toBeUndefined()
+  })
+})
+
   const at = (h: number, m: number) => new Date(2026, 10, 21, h, m).getTime()
   const MIN = 60_000
   const gantt = [

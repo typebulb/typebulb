@@ -2088,6 +2088,7 @@ a.agent-name:hover { text-decoration: underline; }
 /* Outset like .cs-list, so a card's edges meet the rows' borders below it. */
 .bd-group { display: flex; flex-direction: column; gap: .6rem; margin: 0 -.4rem .6rem; }
 .bd-group-head { display: flex; justify-content: flex-end; }
+.bd-chain { display: flex; flex-direction: column; align-items: flex-start; gap: .4rem; }
 .bd-card { border: 1px solid var(--border); border-left: 3px solid var(--warn); padding: .5rem .75rem .6rem; }
 .bd-card.late { border-left-color: var(--err); }
 .bd-card.answered { border-left-color: var(--diff-add); }

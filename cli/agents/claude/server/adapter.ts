@@ -5,6 +5,7 @@ import { capText, dataUriImage, firstLineDigest, plural } from '../../core/serve
 import { listJsonlFiles, readHead, readTail } from '../../core/server/sessions.js'
 import { AgentAdapter, type Linker } from '../../core/server/adapter.js'
 import { ensureBabysitHook, hasBabysitHook } from './babysitHook.js'
+import { backgroundNamed, startBackground, transcriptFacts } from './background.js'
 import type { ChildTranscript, Event, Thread, TokenCounts } from '../../core/events.js'
 import { asStr } from '../../core/format.js'
 
@@ -813,6 +814,10 @@ export class ClaudeAdapter extends AgentAdapter<JsonlEntry> {
   sessionNames() {
     return new Map(liveRecords(this.root).filter(r => r.name).map(r => [r.sessionId!, r.name!]))
   }
+
+  startSession(o: { cwd: string; name: string; mode: string; prompt: string }) { return startBackground(o) }
+  sessionNamed(name: string) { return backgroundNamed(name) }
+  handoffFacts(file: string) { return transcriptFacts(file) }
 
   readPreview(file: string) { return readPreview(file) }
 
