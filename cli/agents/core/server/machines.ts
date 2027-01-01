@@ -57,6 +57,7 @@ export function cpuReading(base: Counters | undefined, now: number, idle: number
 
 // The remote's loops. Each prints `L <idle> <total> <memUsedKb> <memTotalKb> <cores>` every tick, idle and total
 // cumulative, and its process listing every LIST_TICKS: PowerShell as one `P <json>` line, sh as `Q`, ps lines, `Z`.
+// macOS has no cumulative CPU counter to read, so its branch sums top's shares, and top's span is the tick's sleep.
 // Either ends with its session: sh by its next write failing, PowerShell once an ancestor is gone, since Windows'
 // sshd leaves the shell under it running and writing into nothing (measured). Neither outlives the hour.
 const PS_LOOP = `$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
@@ -73,14 +74,21 @@ $o.WriteLine('P '+(ConvertTo-Json -Compress -InputObject $p))}
 $o.Flush()
 if(((Get-Date)-$t0).TotalSeconds -ge ${LIFE_S}){break}
 Start-Sleep -Seconds ${TICK_S}}`
-const SH_LOOP = `k=0; t0=$(date +%s)
+const SH_LOOP = `k=0; t0=$(date +%s); mac=; idle=0; tot=0; export LC_ALL=C
+[ "$(uname)" = Darwin ] && { mac=1; n=$(sysctl -n hw.ncpu); mt=$(($(sysctl -n hw.memsize)/1024)); }
 while :; do
-set -- $(head -1 /proc/stat); shift; tot=0; for v; do tot=$((tot+v)); done
-mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); ma=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
-echo "L $(($4+$5)) $tot $((mt-ma)) $mt $(nproc)" || exit
+if [ $mac ]; then
+i=$(top -l 2 -s ${TICK_S} -n 0 | awk '/^CPU usage/{v=$7} END{if(v!="")printf "%d",v*100}'); [ "$i" ] || { echo "top gave no CPU reading" >&2; exit 1; }
+idle=$((idle+i)); tot=$((tot+10000))
+mu=$(vm_stat | awk '/page size of/{p=$8} /^Anonymous pages/{a=$NF} /^Pages purgeable/{g=$NF} /^Pages wired/{w=$NF} /occupied by compressor/{c=$NF} END{printf "%d",(a-g+w+c)*p/1024}')
+else
+set -- $(head -1 /proc/stat); shift; tot=0; for v; do tot=$((tot+v)); done; idle=$(($4+$5)); n=$(nproc)
+mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); mu=$((mt-$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)))
+fi
+echo "L $idle $tot $mu $mt $n" || exit
 if [ $((k%${LIST_TICKS})) -eq 0 ]; then { echo Q; ps -e -o pid=,ppid=,rss=,time=,etime=,comm=; echo Z; } || exit; fi
 [ $(($(date +%s)-t0)) -ge ${LIFE_S} ] && exit
-k=$((k+1)); sleep ${TICK_S}
+k=$((k+1)); [ $mac ] || sleep ${TICK_S}
 done`
 // PowerShell's -EncodedCommand takes the script as UTF-16LE in base64; it must fit cmd.exe's 8191-character line.
 const PS_COMMAND = `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(PS_LOOP, 'utf16le').toString('base64')}`
@@ -227,11 +235,11 @@ class Remote {
   }
 }
 
-/** `ps -o pid=,ppid=,rss=,time=,etime=,comm=` lines: comm is the program's name, and no command line is read. */
-function procsFromPsComm(lines: string[], now: number): Proc[] {
+/** `ps -o pid=,ppid=,rss=,time=,etime=,comm=` lines: comm is the program's name (its path on macOS), and no command line is read. */
+export function procsFromPsComm(lines: string[], now: number): Proc[] {
   return lines.flatMap(l => {
     const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(l)
-    return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), name: m[6]!.trim(), start: now - clockMs(m[5]!), mb: Number(m[3]) / 1024, cpuMs: clockMs(m[4]!), cmd: '' }] : []
+    return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), name: m[6]!.trim().replace(/^\/.*\//, ''), start: now - clockMs(m[5]!), mb: Number(m[3]) / 1024, cpuMs: clockMs(m[4]!), cmd: '' }] : []
   })
 }
 

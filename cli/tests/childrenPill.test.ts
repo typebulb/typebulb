@@ -1,20 +1,22 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { byAncestry } from '../agents/core/order.js'
 import { childDigest, editedFiles, commandsOf, notable, quietRuns, quietRunsLine, babysitEvents, standingStreaks, fileTouches, sharedFiles, agentReport, statusText, overviewText, laneRuns, NO_GIT } from '../agents/core/childStatus.js'
-import { tagsIn, tagsOf, threadsOf, briefOf, splitAtAsks } from '../agents/core/tags.js'
+import { tagsIn, tagsOf, threadsOf, briefOf, splitAtAsks, type TagThread } from '../agents/core/tags.js'
 import { sessionTags, sessionBackground, sessionPlanFacts } from '../agents/core/server/tagIndex.js'
 import { handoffEvents, handoffFrom, handoffLimit, handoffsUsed, handoffState, handoffView, inCharge, saveHandoff, setStopped } from '../agents/core/server/handoff.js'
 import { saveAnswer } from '../agents/core/server/board.js'
 import { ClaudeAdapter } from '../agents/claude/server/adapter.js'
 import { isRead, commandLabel } from '../agents/core/shell.js'
-import { checkFiles, repoMap } from '../agents/core/server/childReport.js'
+import { checkFiles, childFacts, childSchedule, repoMap } from '../agents/core/server/childReport.js'
 import { parseGantt, projectPlan, scheduleEvents, planChecks, ganttFences, contextFacts, planLines, datedGantt, activityOf, type AgentFact } from '../agents/core/plan.js'
 import { scheduleChart } from '../agents/core/client/gantt.js'
+import { AskActions } from '../agents/core/client/askActions.js'
+import { BoardView } from '../agents/core/client/boardView.js'
 import { machineLine } from '../agents/core/server/machine.js'
-import { cpuReading, loadLine, remoteEvents } from '../agents/core/server/machines.js'
+import { cpuReading, loadLine, procsFromPsComm, remoteEvents } from '../agents/core/server/machines.js'
 import { inProject, processLabel, groupProcesses } from '../agents/core/server/processes.js'
 import type { Event } from '../agents/core/events.js'
 import type { ChildRow } from '../agents/core/client/types.js'
@@ -51,6 +53,59 @@ describe('byAncestry', () => {
 
 // A child's Status (TB-Agent-Children.md): facts counted from its events, no model call.
 const min = 60_000
+
+describe('answering an ask', () => {
+  const flush = () => new Promise(r => setTimeout(r))
+
+  it('stays busy until the threads show the answer, not just until it is recorded', async () => {
+    vi.stubGlobal('tb', { server: { answerAsk: async () => ({ ok: true }) } })
+    let shown = () => {}
+    const asks = new AskActions(() => {}, () => new Promise<void>(r => { shown = r }))
+    const done = asks.answer({ id: 'a', version: 1 } as TagThread, 'accept')
+    await flush()
+    expect(asks.busy('a')).toBe(true)
+    shown(); await done
+    expect(asks.busy('a')).toBe(false)
+    vi.unstubAllGlobals()
+  })
+
+  it('reads the board again after a read already under way, once for several answers', async () => {
+    const reads: (() => void)[] = []
+    vi.stubGlobal('tb', { server: { board: () => new Promise<object>(r => reads.push(() => r({}))) } })
+    const board = new BoardView()
+    board.show(true)
+    let settled = 0
+    const answers = [board.sync(true), board.sync(true)].map(p => p.then(() => { settled++ }))
+    reads[0]!(); await flush()
+    expect([reads.length, settled]).toEqual([2, 0])
+    reads[1]!(); await Promise.all(answers)
+    expect(reads.length).toBe(2)
+    vi.unstubAllGlobals()
+  })
+})
+
+describe('the digest cache', () => {
+  it('keeps only the session last read, by the board and the schedule too', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-digests-'))
+    let parsed = 0
+    const adapter = new class extends ClaudeAdapter {
+      override forRead() { return this }
+      override parseEntry(line: string) { parsed++; return super.parseEntry(line) }
+    }()
+    const kid = (id: string): ChildRow => {
+      const file = join(dir, `${id}.jsonl`)
+      writeFileSync(file, JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content: 'x' } }) + '\n')
+      return { ...row(id), file }
+    }
+    const a = [kid('a')], b = [kid('b')]
+    const reads = (fn: () => unknown) => { parsed = 0; fn(); return parsed }
+    const board = (kids: ChildRow[]) => reads(() => childFacts(adapter, dir, kids))
+    const schedule = (kids: ChildRow[]) => reads(() => childSchedule(adapter, dir, kids, false, 0))
+    expect([board(a), schedule(a)]).toEqual([1, 0])   // one digest serves both
+    expect([schedule(b), board(a)]).toEqual([1, 1])   // the schedule moved on, so a's was dropped
+    expect([board(b), board(a)]).toEqual([1, 1])
+  })
+})
 const brief: Event = { type: 'user', text: 'brief', at: 0 }
 const call = (id: string, name: string, input: Record<string, unknown>, at = 0): Event =>
   ({ type: 'assistant', text: '', thinking: '', tools: [{ id, name, input }], live: false, at })
@@ -856,6 +911,11 @@ describe('handoff', () => {
     expect(cpuReading(r.base, t + 20_000, 505, 1050)).toMatchObject({ busy: 0.5, sample: true })
     // Back after an outage: no sample spans it.
     expect(cpuReading(a.base, t + 5 * 60_000, 9000, 90_000)).toEqual({ base: { at: t + 5 * 60_000, idle: 9000, total: 90_000 } })
+  })
+
+  it('names a remote\'s programs without the path macOS gives, and keeps a Linux kernel thread\'s slash', () => {
+    const names = procsFromPsComm(['  714     1 123568   0:13.44 12:20:50 /System/Library/CoreServices/Software Update.app/Contents/Resources/softwareupdated', '   12     2      0 00:00:01    01:00 kworker/0:1'], 0).map(p => p.name)
+    expect(names).toEqual(['softwareupdated', 'kworker/0:1'])
   })
 
   it('finds a project\'s processes by its folder on their command line, and names each by what it runs', () => {

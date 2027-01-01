@@ -4,6 +4,7 @@ import { cpus, freemem, totalmem } from 'os'
 import { clock, sizeText } from '../format.js'
 import { current, type CpuFacts, type HeldGroup, type MemoryFacts } from '../plan.js'
 import { loadMeter } from './machine.js'
+import { errorMessage } from './context.js'
 import { plural } from './text.js'
 
 // The project's processes by memory, for `typebulb status`, babysit and one line of the schedule
@@ -150,7 +151,7 @@ async function sample() {
     if (!procs.length) return
     const l = listingOf(procs, Date.now(), (totalmem() - freemem()) / 2 ** 20, cpus().length, latest, meter?.().cpu)
     latest = { ...l, groups: groupProcesses(procs, [...roots]) }
-  } finally { busy = false }
+  } catch (err) { console.error('[processes] sample failed:', errorMessage(err)) } finally { busy = false }
 }
 
 /** Sample the project's processes every EVERY_MS while this mirror runs. */

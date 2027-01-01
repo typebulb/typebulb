@@ -2104,6 +2104,8 @@ a.agent-name:hover { text-decoration: underline; }
 .bd-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--btn) 12%, var(--bg)); }
 .bd-btn:active:not(:disabled) { background: color-mix(in srgb, var(--btn) 22%, var(--bg)); }
 .bd-btn:disabled { opacity: .5; cursor: default; }
+/* The clicked button until its answer shows: tinted at once, since the sweep takes a second to cross. */
+.bd-btn.sending:disabled { opacity: 1; border-color: var(--accent); --shimmer-base: color-mix(in srgb, var(--accent) 14%, var(--bg)); }
 /* The recommendation is the one free-text label, so it wraps rather than truncates: short, it stays
    a pill; long, it spans the row and the fixed choices drop below it. */
 .bd-btn.rec { --btn: var(--diff-add); border-color: var(--diff-add); color: var(--diff-add); font-weight: 600; }

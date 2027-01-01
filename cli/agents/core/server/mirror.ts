@@ -409,7 +409,10 @@ export function createMirror<E>(adapter: AgentAdapter<E>) {
     drainFile()
     if (!file) return
     try { unwatchFile(file) } catch {}
-    watchFile(file, { interval: 200 }, () => drainFile())
+    // Outside any RPC, so a throw here would end the process; the next change reads again.
+    watchFile(file, { interval: 200 }, () => {
+      try { drainFile() } catch (err) { console.error('[mirror] transcript read failed:', errorMessage(err)) }
+    })
   }
 
   // Back to the blank state — naming nothing, view cleared. The next send spawns a sessionless

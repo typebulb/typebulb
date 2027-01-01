@@ -3,7 +3,7 @@ import { clock, formatDuration as mins } from '../format.js'
 import { renderMarkdown } from './markdown.js'
 import { stateLine, late, type StatusReport } from '../childStatus.js'
 import type { Tag, TagThread } from '../tags.js'
-import { chosenView, type AskActions } from './askActions.js'
+import { chosenView, SENDING, type AskActions } from './askActions.js'
 
 // The board (TB-Agent-Board.md): the attached session's tagged asks, its moving agents and what was
 // settled today, read from its transcripts on the server with no model call. An answer is recorded
@@ -29,7 +29,8 @@ export class BoardView extends Component {
   open = false
   #data: BoardData | null = null
   #error = ''
-  #fetching = false
+  #fetching?: Promise<void>
+  #queued?: Promise<void>
   #fetchedAt = 0
   #src?: Source
 
@@ -41,13 +42,20 @@ export class BoardView extends Component {
     void this.sync()
   }
 
-  /** Ask for the board again, at most every REFRESH_MS; `now` skips the wait (after an answer). */
+  /** Ask for the board again, at most every REFRESH_MS; `now` skips the wait (after an answer), and is
+   *  read after a read already under way, which may predate the answer. */
   async sync(now = false) {
-    if (!this.open || this.#fetching || (!now && Date.now() - this.#fetchedAt < REFRESH_MS)) return
-    this.#fetching = true
+    if (!this.open) return
+    if (this.#fetching) return now ? this.#queued ??= this.#fetching.then(() => { this.#queued = undefined; return this.#fetch() }) : undefined
+    if (now || Date.now() - this.#fetchedAt >= REFRESH_MS) await this.#fetch()
+  }
+
+  #fetch() { return this.#fetching = this.#read() }
+
+  async #read() {
     try { this.#data = await tb.server.board(true); this.#error = '' }
     catch { this.#error = 'could not read the board' }
-    this.#fetching = false
+    this.#fetching = undefined
     this.#fetchedAt = Date.now()
     this.#src?.onChange()
   }
@@ -120,7 +128,7 @@ export class BoardView extends Component {
         const asks = this.#src!.asks
         return div({ class: 'bd-group' },
           acceptable.length >= 2 ? div({ class: 'bd-group-head' },
-            button({ class: 'bd-btn rec', disabled: acceptable.some(t => asks.busy(t.id)),
+            button({ class: ['bd-btn', 'rec', acceptable.every(t => asks.busy(t.id)) ? SENDING : ''], disabled: acceptable.some(t => asks.busy(t.id)),
               onClick: () => { for (const t of acceptable) void asks.answer(t, 'accept') } },
               `Accept all ${acceptable.length} recommendations`)) : null,
           g.map(t => this.#askCard(t, now)))

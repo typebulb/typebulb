@@ -91,11 +91,18 @@ function digestOf<E>(adapter: AgentAdapter<E>, file: string, cwd: string, from: 
   digests.set(file, entry)
   return entry
 }
+// A session's digests, one per child in order, dropping every other session's. Each reader goes through
+// here: the board and the schedule read without a Status call, and kept every session they had shown.
+function digestsOf<E>(adapter: AgentAdapter<E>, kids: ChildTranscript[], cwd: string): Digested[] {
+  const files = new Set(kids.map(c => c.file))
+  for (const f of digests.keys()) if (!files.has(f)) digests.delete(f)
+  return kids.map(c => digestOf(adapter, c.file, cwd, c.id))
+}
 
 /** The tags a session's children wrote, and each one's brief line, from the digest cache Status
  *  keeps, so the board reads no child twice (TB-Agent-Board.md). */
 export function childFacts<E>(adapter: AgentAdapter<E>, cwd: string, kids: ChildTranscript[]): { tags: Tag[]; briefs: Map<string, string> } {
-  const got = kids.map(c => ({ c, x: digestOf(adapter, c.file, cwd, c.id) }))
+  const all = digestsOf(adapter, kids, cwd), got = kids.map((c, i) => ({ c, x: all[i]! }))
   return { tags: got.flatMap(g => g.x.tags), briefs: new Map(got.map(g => [g.c.id, g.x.d.brief?.line ?? ''])) }
 }
 
@@ -118,7 +125,7 @@ export interface ChildPlanFacts { runStart?: number; boxMs?: number; todos?: { d
  *  finished agent is a new job, as it is a new time box) and that run's box; and its own todo list's
  *  progress, where it keeps one. */
 export function childSchedule<E>(adapter: AgentAdapter<E>, cwd: string, rows: ChildRow[], live: boolean, now: number): { lanes: Lane[]; runs: (Lane & { agent: string })[]; facts: Map<string, ChildPlanFacts> } {
-  const got = rows.map(c => ({ c, d: digestOf(adapter, c.file, cwd, c.id).d }))
+  const all = digestsOf(adapter, rows, cwd), got = rows.map((c, i) => ({ c, d: all[i]!.d }))
   const todosOf = (d: Digest) => {
     const list = [...d.calls].reverse().find(x => Array.isArray(x.input?.todos))?.input.todos as { status?: string }[] | undefined
     return list?.length ? { done: list.filter(t => t.status === 'completed').length, total: list.length } : undefined
@@ -137,9 +144,7 @@ export function childSchedule<E>(adapter: AgentAdapter<E>, cwd: string, rows: Ch
 export async function sessionStatus<E>(adapter: AgentAdapter<E>, cwd: string, s: SessionChildren, only?: string | Set<string>): Promise<{ reports: (StatusReport & { depth: number; parentId?: string })[]; files: CheckFile[] }> {
   const kids = byAncestry([...s.children].sort((a, b) => (a.started ?? a.mtime) - (b.started ?? b.mtime)))
   const slowMs = sessionSlowMs(s.sessionId)
-  const got = kids.map(c => digestOf(adapter, c.file, cwd, c.id))
-  const files = new Set(kids.map(c => c.file))
-  for (const f of digests.keys()) if (!files.has(f)) digests.delete(f)
+  const got = digestsOf(adapter, kids, cwd)
   const written = [...new Set(got.flatMap(g => g.touches.writes.map(w => w.path)))]
   const repos = repoMap(cwd, written)
   const shared = sharedFiles(kids.map((c, i) => ({ id: c.id, writes: got[i]!.touches.writes, reads: got[i]!.touches.reads })), repos.lands)

@@ -1,12 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdtemp, mkdir, rm, readdir, writeFile, chmod } from 'fs/promises'
+import { mkdtemp, mkdir, rm, readdir, readFile, writeFile, chmod } from 'fs/promises'
 import { tmpdir } from 'os'
 import * as path from 'path'
 import { spawn } from 'child_process'
 import * as http from 'http'
-import { listBulbServers, registerServer, stopBulbServer, bulbServerCommand, agentViewerCommand, findProjectViewer, readWaitCursor, writeWaitCursor, serversForBulb, stopServersForBulb, clearServerLog, readServerLog, serverLogPath, runMarker, sliceRunLog, type BulbServer } from '../src/serve/serverRegistry.js'
+import { listBulbServers, registerServer, stopBulbServer, bulbServerCommand, agentViewerCommand, findProjectViewer, readWaitCursor, writeWaitCursor, serversForBulb, stopServersForBulb, startServerLog, clearServerLog, readServerLog, serverLogPath, runMarker, sliceRunLog, type BulbServer } from '../src/serve/serverRegistry.js'
 import { resolvePort, assignedPortFor, findAvailablePort, lastRunTimes } from '../src/serve/portBlocks.js'
 import { runWeb } from '../src/run/web.js'
+import { recordCrashes } from '../src/serve/crashLog.js'
 import { parseArgs } from '../src/args.js'
 import { VERSION } from '../src/version.js'
 
@@ -277,6 +278,33 @@ describe('serverRegistry', () => {
 
     await writeFile(serverLogPath(process.pid), 'run 2\n')           // the next, clean run
     expect(readServerLog(process.pid, staleOffset).text).toBe('run 2\n')   // offset > length ⇒ from 0
+  })
+
+  // Node prints a fatal error past the log's tee, so the crash file is its only record (TB-CLI.md).
+  it('startServerLog records a fatal error under crashes/, and stops at shutdown', async () => {
+    const home = dir
+    process.env.TYPEBULB_SERVERS_DIR = path.join(home, 'servers')
+    const stop = startServerLog(process.pid)
+    process.emit('uncaughtExceptionMonitor', new Error('boom'), 'uncaughtException')
+    const [file, ...rest] = await readdir(path.join(home, 'crashes'))
+    expect(rest).toEqual([])
+    expect(await readFile(path.join(home, 'crashes', file!), 'utf8')).toMatch(/uncaughtException[\s\S]*Error: boom/)
+    await rm(path.join(home, 'crashes', file!))
+    stop()
+    process.emit('uncaughtExceptionMonitor', new Error('late'), 'uncaughtException')
+    expect(await readdir(path.join(home, 'crashes'))).toEqual([])
+  })
+
+  it('keeps a note while memory is nearly out, gone after a clean stop', async () => {
+    process.env.TYPEBULB_SERVERS_DIR = path.join(dir, 'servers')
+    vi.useFakeTimers()
+    try {
+      const stop = recordCrashes(1)
+      vi.advanceTimersByTime(1000)
+      expect(await readdir(path.join(dir, 'crashes'))).toHaveLength(1)
+      stop()
+      expect(await readdir(path.join(dir, 'crashes'))).toEqual([])
+    } finally { vi.useRealTimers() }
   })
 
   // `typebulb logs --run` (TB-CLI.md): slice the append-across-reloads log to one run, delimited by

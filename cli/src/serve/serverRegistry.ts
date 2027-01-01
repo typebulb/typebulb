@@ -17,6 +17,7 @@ import * as path from 'path'
 import { fileURLToPath } from 'url'
 import { serversDir, isUnderProject, normalizeBulbPath, warnStateDirOnce } from './paths.js'
 import { assignedPortFor } from './portBlocks.js'
+import { recordCrashes } from './crashLog.js'
 import { VERSION } from '../version.js'
 
 export interface BulbServer {
@@ -128,12 +129,14 @@ export function writeWaitCursor(pid: number, offset: number, match = ''): void {
  * tails the JSONL. The original streams are kept, so a foreground terminal launch still
  * prints to its terminal. Bounded: once the file passes 2×cap it's trimmed to its last cap
  * bytes (recent output survives, disk stays bounded). Best-effort — never breaks the server
- * over a logging failure. Returns a restore fn (called from the runner's shutdown cleanup).
+ * over a logging failure. A fatal error never passes the tee, so crashLog.ts records it. Returns a
+ * restore fn (called from the runner's shutdown cleanup).
  */
 export function startServerLog(pid: number): () => void {
+  const stopCrashes = recordCrashes()
   const p = serverLogPath(pid)
   try { mkdirSync(serversDir(), { recursive: true }); writeFileSync(p, '') }
-  catch { return () => {} }
+  catch { return stopCrashes }
   const origOut = process.stdout.write.bind(process.stdout)
   const origErr = process.stderr.write.bind(process.stderr)
   let written = 0
@@ -154,7 +157,7 @@ export function startServerLog(pid: number): () => void {
   }
   process.stdout.write = ((chunk: never, ...rest: never[]) => { tee(chunk); return (origOut as (...a: never[]) => boolean)(chunk, ...rest) }) as typeof process.stdout.write
   process.stderr.write = ((chunk: never, ...rest: never[]) => { tee(chunk); return (origErr as (...a: never[]) => boolean)(chunk, ...rest) }) as typeof process.stderr.write
-  return () => { process.stdout.write = origOut; process.stderr.write = origErr }
+  return () => { stopCrashes(); process.stdout.write = origOut; process.stderr.write = origErr }
 }
 
 /**
